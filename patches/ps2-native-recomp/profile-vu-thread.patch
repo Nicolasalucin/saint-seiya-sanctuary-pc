@@ -1,0 +1,97 @@
+diff --git a/host/main.cpp b/host/main.cpp
+index 0d483d7..fa0d933 100644
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -667,7 +667,19 @@ static int run_threads_headless(const std::function<int()> &emulate) {
+     ps2::start_render_thread();
+     if (!std::getenv("PS2_NO_VU_THREAD")) {
+         ps2::start_vu_thread();
++#ifdef PS2_PROFILE
++        // PS2_PROFILE_VU=<file> (experiment): the sampling profiler (PS2_PROFILE_FROM / PS2_PROFILE_TO) watches the VU thread instead of the
++        // emulation thread; leave PS2_PROFILE unset, the profiler follows one thread only
++        const char *vu_profile = std::getenv("PS2_PROFILE_VU");
++        const char *vu_from = std::getenv("PS2_PROFILE_FROM");
++        const std::uint64_t vu_from_frame = vu_from ? std::strtoull(vu_from, nullptr, 10) : 0;
++        std::thread([vu_profile, vu_from_frame] {
++            if (vu_profile) start_profile(vu_from_frame);
++            ps2::run_vu_thread();
++        }).detach();
++#else
+         std::thread(ps2::run_vu_thread).detach();
++#endif
+     }
+     std::atomic<bool> done{false};
+     int result = 0;
+@@ -692,6 +704,9 @@ static int run_threads_headless(const std::function<int()> &emulate) {
+     while (!done.load())
+         if (ps2::render_pending(false, pictures.empty() ? none : save, nullptr, 8.0) == ps2::Rendered::idle) ps2::wait_render_work(4);
+     emulation.join();
++#ifdef PS2_PROFILE
++    if (const char *vu_profile = std::getenv("PS2_PROFILE_VU")) write_profile(vu_profile);
++#endif
+     std::fflush(nullptr);
+     std::_Exit(result);
+ }
+diff --git a/host/profile_win.cpp b/host/profile_win.cpp
+index 25ac874..1661dbf 100644
+--- a/host/profile_win.cpp
++++ b/host/profile_win.cpp
+@@ -38,6 +38,8 @@ struct Sample {
+ 
+ constexpr std::size_t kMaxSamples = 1'000'000;  // 16 MB; about 15 minutes of sampling, later samples are dropped
+ HANDLE g_target = nullptr;
++HANDLE g_caller = nullptr;  // PS2_PROFILE_VU (experiment): the thread that called start_profile, kept so arm() (run later from the vblank callback, on the
++                            // emulation thread) samples that thread and not the one it runs on
+ std::atomic<bool> g_running{false};
+ std::thread g_thread;
+ std::vector<Sample> g_samples;
+@@ -107,8 +109,15 @@ void arm() {
+     if (g_armed) return;
+     g_armed = true;
+     // a real handle of the calling (emulation) thread: GetCurrentThread() is only a placeholder
+-    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_target,
+-                         THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0)) {
++    bool opened = true;
++    if (g_caller) {
++        g_target = g_caller;
++        g_caller = nullptr;
++    } else {
++        opened = DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_target,
++                                 THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0) != 0;
++    }
++    if (!opened) {
+         std::fprintf(stderr, "[profile] cannot open the emulation thread (error %lu)\n", GetLastError());
+         return;
+     }
+@@ -238,6 +247,10 @@ std::string describe(std::uintptr_t address, std::uintptr_t image_begin, std::ui
+ // profiled alone (the God of War II film: its in-engine part, the full-motion video and what follows have different limits).
+ void start_profile(std::uint64_t from_frame) {
+     g_from = from_frame;
++    if (std::getenv("PS2_PROFILE_VU") &&
++        !DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_caller,
++                         THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0))
++        std::fprintf(stderr, "[profile] cannot open the calling thread (error %lu)\n", GetLastError());
+     const char *to = std::getenv("PS2_PROFILE_TO");
+     const std::uint64_t until = to ? std::strtoull(to, nullptr, 10) : 0;
+     if (!g_from) arm();
+@@ -319,5 +332,20 @@ void write_profile(const char *path) {
+     shown = 0;
+     for (const auto &[name, hits] : sorted(inclusive))
+         if (shown++ < 60) std::fprintf(f, "%5.1f%% %7llu  %s\n", percent(hits), static_cast<unsigned long long>(hits), name.c_str());
++    // PS2_PROFILE_PCS=<n> (experiment): the n busiest instruction addresses inside ps2run.exe, as offsets from the image base (RVA), to
++    // find the hot instructions of one function with a disassembler (llvm-objdump --start-address=<image base + rva>)
++    if (const char *pcs = std::getenv("PS2_PROFILE_PCS")) {
++        const std::size_t want = std::strtoull(pcs, nullptr, 10);
++        std::unordered_map<std::uint64_t, std::uint64_t> by_pc;
++        for (std::size_t i = 0; i < total && i < g_samples.size(); ++i)
++            if (g_samples[i].pc >= g_image_begin && g_samples[i].pc < g_image_end) ++by_pc[g_samples[i].pc - g_image_begin];
++        std::vector<std::pair<std::uint64_t, std::uint64_t>> list(by_pc.begin(), by_pc.end());
++        std::sort(list.begin(), list.end(), [](const auto &a, const auto &b) { return a.second > b.second || (a.second == b.second && a.first < b.first); });
++        std::fprintf(f, "\n# busiest instruction addresses in ps2run.exe (rva from the image base 0x%llx at run time), samples\n",
++                     static_cast<unsigned long long>(g_image_begin));
++        for (std::size_t k = 0; k < list.size() && k < want; ++k)
++            std::fprintf(f, "%5.1f%% %7llu  rva 0x%llx\n", percent(list[k].second), static_cast<unsigned long long>(list[k].second),
++                         static_cast<unsigned long long>(list[k].first));
++    }
+     std::fclose(f);
+ }

@@ -1,0 +1,126 @@
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -2922,8 +2922,114 @@
+     while (tiles::Job *job = tiles::next_finished(all)) place_tiles(job);
+ }
+ 
++// batch-dump (patch 27, Saint Seiya port): PS2_BATCH_DUMP=<from>,<to> (frame_count window). At frame <from> every batch of the frame is listed
++// (index of its raster command, shapes, tiles, entries, set-ups) and the batches that cover almost the whole tile grid (3073 tiles or more, the
++// ones that dispatch 4096 workgroups) are described in full: the registers of their set-ups, and the first shapes. Over the whole window it counts
++// the batches that carry a mipmap table, the big ones that read a decoded texture (dec != ~0) or write with a frame mask, and the shape kinds.
++// One summary line when the window closes. The tile lists are built on the drawing thread while this is on (tiles_to_helper), as with PS2_GPU_PROFILE.
++// Off: one flag test per batch.
++struct BatchDump {
++    bool on = false, printed = false;
++    std::uint64_t from = 0, to = 0, detail = 1;   // detail: how many frames from `from` are listed batch by batch (the third number of the variable)
++    std::uint64_t batches = 0, mip_batches = 0, big = 0, big_mip = 0, big_dec = 0, big_fbmsk = 0, big_tme = 0, big_bilinear = 0;
++    std::uint64_t kinds[4] = {}, big_kinds[4] = {}, fpsm[64] = {};
++    BatchDump() {
++        const char *e = std::getenv("PS2_BATCH_DUMP");
++        if (!e || !*e) return;
++        unsigned long long f = 0, t = 0, d = 1;
++        const int n = std::sscanf(e, "%llu,%llu,%llu", &f, &t, &d);
++        if (n >= 2 && t > f) from = f, to = t, detail = n >= 3 && d ? d : 1, on = true;
++    }
++} g_bdump;
++
++void batch_dump(const Batch &b, std::uint32_t prims, std::uint32_t tiles, std::uint32_t entries, std::uint32_t groups, bool mip) {
++    const std::uint64_t f = frame_count();
++    if (f >= g_bdump.to) {
++        if (!g_bdump.printed && g_bdump.batches) {
++            g_bdump.printed = true;
++            std::fprintf(stderr, "[batch-dump] window %llu..%llu: %llu batches (%llu with a mipmap table); big batches (3073 tiles or more) %llu "
++                         "(with a mipmap table %llu, a decoded texture %llu, a frame mask %llu, TME %llu, BILINEAR %llu); shape kinds, all batches: triangle %llu, sprite %llu, line %llu, other %llu; "
++                         "in big batches: triangle %llu, sprite %llu, line %llu, other %llu; big batches by fpsm: 0x00 %llu, 0x01 %llu, 0x02 %llu, 0x0A %llu, other %llu\n",
++                         static_cast<unsigned long long>(g_bdump.from), static_cast<unsigned long long>(g_bdump.to), static_cast<unsigned long long>(g_bdump.batches),
++                         static_cast<unsigned long long>(g_bdump.mip_batches), static_cast<unsigned long long>(g_bdump.big), static_cast<unsigned long long>(g_bdump.big_mip),
++                         static_cast<unsigned long long>(g_bdump.big_dec), static_cast<unsigned long long>(g_bdump.big_fbmsk), static_cast<unsigned long long>(g_bdump.big_tme),
++                         static_cast<unsigned long long>(g_bdump.big_bilinear), static_cast<unsigned long long>(g_bdump.kinds[0]), static_cast<unsigned long long>(g_bdump.kinds[1]),
++                         static_cast<unsigned long long>(g_bdump.kinds[2]), static_cast<unsigned long long>(g_bdump.kinds[3]), static_cast<unsigned long long>(g_bdump.big_kinds[0]),
++                         static_cast<unsigned long long>(g_bdump.big_kinds[1]), static_cast<unsigned long long>(g_bdump.big_kinds[2]), static_cast<unsigned long long>(g_bdump.big_kinds[3]),
++                         static_cast<unsigned long long>(g_bdump.fpsm[0]), static_cast<unsigned long long>(g_bdump.fpsm[1]), static_cast<unsigned long long>(g_bdump.fpsm[2]),
++                         static_cast<unsigned long long>(g_bdump.fpsm[10]), static_cast<unsigned long long>(g_bdump.fpsm[63]));
++        }
++        return;
++    }
++    if (f < g_bdump.from) return;
++    const std::uint32_t *pw = b.prims.data();
++    const std::uint32_t nset = static_cast<std::uint32_t>(b.setups.size() / kSetupWords);
++    const bool big = groups >= 3073;
++    std::uint64_t kinds[4] = {};
++    std::vector<std::uint32_t> uses(nset ? nset : 1, 0);
++    for (std::uint32_t i = 0; i < prims; ++i) {
++        const std::uint32_t *r = pw + static_cast<std::size_t>(i) * kPrimWords;
++        ++kinds[std::min<std::uint32_t>(r[1] & 0xFFu, 3u)];
++        if (r[0] < nset) ++uses[r[0]];
++    }
++    ++g_bdump.batches;
++    if (mip) ++g_bdump.mip_batches;
++    for (int k = 0; k < 4; ++k) g_bdump.kinds[k] += kinds[k];
++    bool any_dec = false, any_fbmsk = false, any_tme = false, any_bilinear = false;
++    std::uint32_t fpsm0 = 0, used_sets = 0, n_dec = 0, n_tme = 0, n_abe = 0, n_msk = 0;
++    for (std::uint32_t s = 0, shown = 0; s < nset; ++s) {
++        if (!uses[s]) continue;
++        const std::uint32_t *w = b.setups.data() + static_cast<std::size_t>(s) * kSetupWords;
++        if (shown == 0) fpsm0 = w[3];
++        any_dec |= w[24] != 0xFFFFFFFFu;
++        any_fbmsk |= w[4] != 0;
++        any_tme |= (w[0] & 2u) != 0;
++        any_bilinear |= (w[0] & 16384u) != 0;
++        ++used_sets;
++        n_dec += w[24] != 0xFFFFFFFFu;
++        n_tme += (w[0] & 2u) != 0;
++        n_abe += (w[0] & 8u) != 0;
++        n_msk += w[4] != 0;
++        ++shown;
++    }
++    if (big) {
++        ++g_bdump.big;
++        if (mip) ++g_bdump.big_mip;
++        if (any_dec) ++g_bdump.big_dec;
++        if (any_fbmsk) ++g_bdump.big_fbmsk;
++        if (any_tme) ++g_bdump.big_tme;
++        if (any_bilinear) ++g_bdump.big_bilinear;
++        for (int k = 0; k < 4; ++k) g_bdump.big_kinds[k] += kinds[k];
++        ++g_bdump.fpsm[fpsm0 < 63 ? fpsm0 : 63];
++    }
++    if (f >= g_bdump.from + g_bdump.detail) return;
++    std::uint64_t hash = 1469598103934665603ull;
++    for (std::size_t i = 0; i < static_cast<std::size_t>(prims) * kPrimWords; ++i) hash = (hash ^ pw[i]) * 1099511628211ull;
++    for (std::uint32_t s = 0; s < nset; ++s)
++        for (std::uint32_t k = 0; k < kSetupWords; ++k)
++            if (k != 1) hash = (hash ^ b.setups[static_cast<std::size_t>(s) * kSetupWords + k]) * 1099511628211ull;
++    std::fprintf(stderr, "[batch-dump] frame %llu command %zu: shapes %u (triangle %llu, sprite %llu, line %llu, other %llu), tiles %u, entries %u, groups %u, set-ups %u, mipmap table %d%s, screen box %d,%d..%d,%d, FRAME fbp %u fbw %u fpsm %02X, ZBUF zbp %u zpsm %02X, hash %016llx, used set-ups %u (decoded texture %u, TME %u, ABE %u, frame mask %u)\n",
++                 static_cast<unsigned long long>(f), g_commands.size(), prims, static_cast<unsigned long long>(kinds[0]), static_cast<unsigned long long>(kinds[1]),
++                 static_cast<unsigned long long>(kinds[2]), static_cast<unsigned long long>(kinds[3]), tiles, entries, groups, nset, mip ? 1 : 0, big ? " BIG" : "",
++                 b.minx, b.miny, b.maxx, b.maxy, b.fbp, b.fbw, b.fpsm, b.zbp, b.zpsm, static_cast<unsigned long long>(hash), used_sets, n_dec, n_tme, n_abe, n_msk);
++    if (!big) return;
++    std::uint32_t shown = 0;
++    for (std::uint32_t s = 0; s < nset && shown < 6; ++s) {
++        if (!uses[s]) continue;
++        ++shown;
++        const std::uint32_t *w = b.setups.data() + static_cast<std::size_t>(s) * kSetupWords;
++        std::fprintf(stderr, "[batch-dump]   set-up %u (%u shapes): flags %u fbp %u fbw %u fpsm %02X fbmsk %08X zbp %u zpsm %02X modes %08X aref %u tbp %u tbw %u tpsm %02X tw %u th %u cpsm %02X csa %u clut %u dec %08X scissor x %u..%u y %u..%u\n",
++                     s, uses[s], w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[12], w[13], w[14], w[15] & 0xFFu, w[15] >> 8, w[16], w[17], w[22], w[24],
++                     w[10] & 0xFFFFu, w[10] >> 16, w[11] & 0xFFFFu, w[11] >> 16);
++    }
++    for (std::uint32_t i = 0; i < prims && i < 4; ++i) {
++        const std::uint32_t *r = pw + static_cast<std::size_t>(i) * kPrimWords;
++        std::fprintf(stderr, "[batch-dump]   shape %u: set-up %u kind %u box x %u..%u y %u..%u\n", i, r[0], r[1] & 0xFFu, r[2] & 0xFFFFu, r[3] & 0xFFFFu, r[2] >> 16, r[3] >> 16);
++    }
++}
++
+ // The tile helper may build the lists (tiles.hpp); see flush_batch.
+-bool tiles_to_helper() { return tiles::threaded() && !g_live && !g_bench.capturing && !g_profile_out && !hw::enabled(); }
++bool tiles_to_helper() { return tiles::threaded() && !g_live && !g_bench.capturing && !g_profile_out && !g_bdump.on && !hw::enabled(); }
+ 
+ void flush_batch() {
+     Batch &b = g_batch;
+@@ -2989,6 +3095,7 @@
+     }
+     if (g_bench.capturing && hw::enabled()) hw::capture_batch(static_cast<std::uint32_t>(g_bench.subs.size()), static_cast<std::uint32_t>(g_commands.size()), b.prims.data(), prims, b.setups.data(), static_cast<std::uint32_t>(b.setups.size() / kSetupWords));
+     const std::uint32_t groups = raster_groups(lists);
++    if (g_bdump.on && !job) batch_dump(b, prims, lists.tiles, lists.total, groups, mip_offset != 0xFFFFFFFFu);
+     g_commands.push_back({kRaster, std::min(groups, 1024u), (groups + 1023) / 1024, param, mip_offset != 0xFFFFFFFFu, lists.strips || g_split});
+     g_shape_params.push_back(param);
+     if (job) {  // the helper has the records; the slots wait for its numbers

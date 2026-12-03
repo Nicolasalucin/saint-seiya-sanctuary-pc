@@ -1,0 +1,18 @@
+{
+  "serial": "SLES-53201",
+  "title": "Saint Seiya: The Sanctuary (Europe) (En,Fr,De,Es,It)",
+  "image": {
+    "source": "Redump disc 4676. Valores obtenidos por búsqueda web; redump.org no fue accesible para leerlos directamente.",
+    "size": 1743847424,
+    "sectors": 851488,
+    "crc32": "fbd339fb",
+    "md5": "156c714b7fd2828b1ebe411c65226874",
+    "sha1": "919baf4e53ed2838181d1ee9de88be9ef51ee8e7"
+  },
+  "volume_id": "SLES_53201",
+  "boot_file": "SLES_532.01",
+  "boot_file_sha256": {
+    "value": "e5f23e88561f7f5175589eae873366f1f8eee74a4c2da19e57e44a0a6840eb53",
+    "source": "medido en esta imagen verificada contra Redump (no proviene de Redump)"
+  }
+}

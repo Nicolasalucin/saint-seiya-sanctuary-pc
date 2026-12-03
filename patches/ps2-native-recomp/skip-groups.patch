@@ -1,0 +1,26 @@
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -3712,6 +3712,15 @@
+             if (list.find(kEntryPoints[k]) != std::string::npos) mask |= 1u << k;
+         return mask;
+     }();
++    // skip-groups (patch 25): PS2_GPU_SKIP_GROUPS=<lo>,<hi> leaves out the raster dispatches whose workgroup count x*y is in [lo, hi) (the picture is wrong;
++    // only to see what each size of dispatch costs without timestamps). Off: one test per dispatch.
++    static const std::array<std::uint64_t, 2> skip_groups = [] {
++        unsigned long long lo = 0, hi = 0;
++        const std::string spec = os::env("PS2_GPU_SKIP_GROUPS");
++        if (std::sscanf(spec.c_str(), "%llu,%llu", &lo, &hi) != 2) return std::array<std::uint64_t, 2>{~0ull, 0ull};
++        return std::array<std::uint64_t, 2>{lo, hi};
++    }();
++    static const int raster_pipeline = [] { for (int k = 0; k < kPipelines; ++k) if (std::strcmp(kEntryPoints[k], "raster") == 0) return k; return -1; }();
+     std::uint32_t command_index = 0;
+     for (const Command &c : g_commands) {
+         if (card_work && hw::live_before(command_index)) {  // the card's work that goes before this command (the order of the command stream)
+@@ -3722,6 +3731,7 @@
+         ++command_index;
+         ++g_dispatches[c.pipeline];
+         if (skip & (1u << c.pipeline)) continue;
++        if (static_cast<int>(c.pipeline) == raster_pipeline && static_cast<std::uint64_t>(c.x) * c.y >= skip_groups[0] && static_cast<std::uint64_t>(c.x) * c.y < skip_groups[1]) continue;
+         if (c.pipeline != current || c.mip != current_mip || c.strips != current_strips) {
+             wt::Scope s(wt::kSetPipeline);
+             wgpuComputePassEncoderSetPipeline(pass, pipeline_of(c));

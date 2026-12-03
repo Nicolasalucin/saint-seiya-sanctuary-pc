@@ -1,0 +1,36 @@
+diff --git a/runtime/src/dispatch.cpp b/runtime/src/dispatch.cpp
+index 8cd4e57..25bc448 100644
+--- a/runtime/src/dispatch.cpp
++++ b/runtime/src/dispatch.cpp
+@@ -27,6 +27,23 @@ std::uint32_t g_unit_size = 1;
+ std::set<std::uint32_t> g_misses;
+ std::set<std::string> g_module_misses;
+ 
++// Experiment (Saint Seiya port, phase 1): with PS2_TRACE_ENTRIES=<file> every address the EE reaches through dispatch() (indirect
++// calls and jumps, cross-unit jumps) is remembered in a bitmap of the 32 MB of RAM and written, one hex address per line, when
++// the process ends. Used to check that a static function map covers the code a run really enters. Costs one branch per dispatch.
++struct EntryTrace {
++    std::vector<std::uint8_t> seen = std::vector<std::uint8_t>(0x2000000u >> 2);
++    const char *path = std::getenv("PS2_TRACE_ENTRIES");
++    ~EntryTrace() {
++        if (!path) return;
++        if (std::FILE *f = std::fopen(path, "w")) {
++            for (std::size_t i = 0; i < seen.size(); ++i)
++                if (seen[i]) std::fprintf(f, "%08zx\n", i << 2);
++            std::fclose(f);
++        }
++    }
++};
++EntryTrace g_entry_trace;
++
+ constexpr std::uint32_t kModuleMagic = 0x32524E53u;
+ // The "xff2" objects of Shadow of the Colossus: same search, the size sits at 0x14
+ constexpr std::uint32_t kXffMagic = 0x32666678u;
+@@ -367,6 +384,7 @@ void dispatch(Cpu &c, std::uint32_t, std::uint32_t depth) {
+     const std::uint32_t pc = c.pc;
+     if (pc & kUnwind) return;
+     if (pc == kHandlerReturn || pc == kIdle) return;
++    if (g_entry_trace.path) g_entry_trace.seen[(pc & 0x1FFFFFFu) >> 2] = 1;
+     if (g_forced.on && interp_forced(pc)) [[clang::musttail]] return interpret(c, 0u, depth);
+     const UnitInfo *u = unit_for(pc);
+     const std::uint16_t id = u ? u->entries[(pc - u->base) >> 2] : 0;

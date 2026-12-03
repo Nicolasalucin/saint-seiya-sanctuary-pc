@@ -1,0 +1,78 @@
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -1412,6 +1412,16 @@
+             queue::guard(a.page_lo, static_cast<std::size_t>(a.page_hi - a.page_lo), false);
+             if (real.size() == static_cast<std::size_t>(hi - lo)) std::memcpy(lo, real.data(), real.size());
+             a.state.store(kFree);
++            // PS2_TRIP_STEP: downloads may share a page (arm conflicts by bytes), so the pages another one still holds are guarded again
++            if (step_on())
++                for (std::uint8_t *pg = a.page_lo; pg < a.page_hi; pg += queue::guard_page())
++                    for (const Armed &o : g_armed) {
++                        const std::uint32_t st = o.state.load();
++                        if ((st == kArmed || st == kResolving) && pg >= o.page_lo && pg < o.page_hi) {
++                            queue::guard(pg, queue::guard_page(), true);
++                            break;
++                        }
++                    }
+             g_armed_count.fetch_sub(1);
+             g_counts.resolved.fetch_add(1);
+             a.freed.fetch_add(1);
+@@ -1453,19 +1463,32 @@
+     }
+     if (step_on() && queue::role() == queue::Role::Emulation) {
+         // Only the emulation thread reads a download's bytes (F-0044, code reading): a touch of it away from them is let through
+-        // for one instruction, and on_step guards the page again.
+-        std::lock_guard lock(g_mutex);
+-        bool far = true, any = false;
+-        for (const Armed &a : g_armed) {
+-            if (a.state.load() == kFree || !covers(a)) continue;
+-            any = true;
++        // for one instruction, and on_step guards the page again. A touch near some of the downloads on the page makes only those
++        // right (one being made right by another thread counts as near) and the instruction is tried again: if another download
++        // still holds the page, it faults again and is stepped over.
++        const auto close_to = [&](const Armed &a) {
++            if (!covers(a)) return false;
++            if (a.state.load() != kArmed) return true;
+             const std::uintptr_t lo = reinterpret_cast<std::uintptr_t>(a.lo.load()), hi = reinterpret_cast<std::uintptr_t>(a.hi.load());
+-            if (a.state.load() != kArmed || (address + 32 > lo && address < hi + 32)) far = false;
+-        }
+-        if (any && far) {
+-            queue::guard(page_down(reinterpret_cast<std::uint8_t *>(address)), queue::guard_page(), false);
+-            g_step.stepped.fetch_add(1);
+-            return 2;
++            return address + 32 > lo && address < hi + 32;
++        };
++        bool far = true, any = false;
++        {
++            std::lock_guard lock(g_mutex);
++            for (const Armed &a : g_armed) {
++                if (a.state.load() == kFree || !covers(a)) continue;
++                any = true;
++                if (close_to(a)) far = false;
++            }
++            if (any && far) {
++                queue::guard(page_down(reinterpret_cast<std::uint8_t *>(address)), queue::guard_page(), false);
++                g_step.stepped.fetch_add(1);
++                return 2;
++            }
++        }
++        if (any) {  // with g_mutex released: resolve may wait for the drawing thread (issue #122)
++            resolve(close_to, kByTouch);
++            return 1;
+         }
+     }
+     for (;;) {
+@@ -1509,7 +1532,12 @@
+     if (page_lo < g_ram || page_hi > g_ram + kRamSize) return false;
+     static const bool handler = (queue::on_guard_fault(on_fault, on_step), true);
+     (void)handler;
+-    const auto meets = [&](const Armed &a) { return a.page_lo < page_hi && page_lo < a.page_hi; };
++    // A download whose pages meet these is made right first; under PS2_TRIP_STEP only one whose bytes meet these (F-0044: the next
++    // download into the same page, the other half of a double buffer, made almost every one right before the game read its bytes)
++    const auto meets = [&](const Armed &a) {
++        if (step_on()) return a.lo.load() < hi && lo < a.hi.load();
++        return a.page_lo < page_hi && page_lo < a.page_hi;
++    };
+     // the same bytes again: the new download overwrites all of them, so the old ones are never seen; it takes the old one's slot
+     const auto same = [&](const Armed &a) { return a.state.load() == kArmed && a.lo.load() == lo && a.hi.load() == hi; };
+     for (bool full = false;;) {

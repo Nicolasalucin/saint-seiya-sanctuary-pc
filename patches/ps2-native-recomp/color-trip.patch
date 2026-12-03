@@ -1,0 +1,124 @@
+diff --git a/runtime/src/gs/gs.cpp b/runtime/src/gs/gs.cpp
+index 159979d..64ef8a4 100644
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -1163,12 +1163,38 @@ bool log_on() {
+     return on;
+ }
+ 
+-// The download's rectangle as whole pages: first byte and length in graphics memory (equal to the bytes the download gives).
+-bool shape(std::uint64_t buf, std::uint64_t pos, std::uint64_t reg, std::uint32_t &first, std::uint32_t &bytes) {
++// PS2_COLOR_TRIP=1 (experiment, F-0044): colour downloads (PSMCT32, PSMCT16, PSMCT16S) of any rectangle go the trip's way too: the
++// drawing thread copies the graphics-memory range that holds the rectangle where the download stands, and the bytes are made from it
++// only when something touches them. Same guard as for depth, so the same argument for exactness; such a trip is never put back by an
++// upload (its copy is more than the rectangle), an upload of its bytes sends the real ones.
++bool color_on() {
++    static const bool on = [] {
++        const char *v = std::getenv("PS2_COLOR_TRIP");
++        return v && std::atoi(v) != 0;
++    }();
++    return on;
++}
++
++// The download's rectangle as a range of graphics memory: first byte and length (for depth whole pages, equal to the bytes the
++// download gives) and out, the bytes the download gives (a colour rectangle: less than the range).
++bool shape(std::uint64_t buf, std::uint64_t pos, std::uint64_t reg, std::uint32_t &first, std::uint32_t &bytes, std::uint32_t &out) {
+     const std::uint32_t sbp = static_cast<std::uint32_t>(buf) & 0x3FFFu, sbw = static_cast<std::uint32_t>(buf >> 16) & 0x3Fu;
+     const std::uint32_t spsm = static_cast<std::uint32_t>(buf >> 24) & 0x3Fu;
+     const std::uint32_t ssax = static_cast<std::uint32_t>(pos) & 0x7FFu, ssay = static_cast<std::uint32_t>(pos >> 16) & 0x7FFu;
+     const std::uint32_t rrw = static_cast<std::uint32_t>(reg) & 0xFFFu, rrh = static_cast<std::uint32_t>(reg >> 32) & 0xFFFu;
++    if (color_on() && (spsm == PSMCT32 || spsm == PSMCT16 || spsm == PSMCT16S)) {
++        // read_pixel's address grows with x and with y, so the corners' pages bound every pixel (as download_source takes them)
++        if (!rrw || !rrh || ssax + rrw > 2048 || ssay + rrh > 2048) return false;
++        const std::uint32_t ph = spsm == PSMCT32 ? 32u : 64u;
++        const std::uint64_t lo = page_address(sbp, sbw, ssax, ssay, 64, ph);
++        const std::uint64_t hi = static_cast<std::uint64_t>(page_address(sbp, sbw, ssax + rrw - 1, ssay + rrh - 1, 64, ph)) + 8192;
++        const std::uint64_t given = static_cast<std::uint64_t>(rrw) * rrh * bits_per_pixel(spsm) / 8;
++        if (hi > kMemorySize || given % 16) return false;
++        first = static_cast<std::uint32_t>(lo);
++        bytes = static_cast<std::uint32_t>(hi - lo);
++        out = static_cast<std::uint32_t>(given);
++        return true;
++    }
+     if (spsm != PSMZ32 && spsm != PSMZ16 && spsm != PSMZ16S) return false;
+     const std::uint32_t ph = spsm == PSMZ32 ? 32u : 64u;  // a page is 64 pixels wide in all three
+     if (!sbw || sbp % 32u || ssax || rrw != sbw * 64u || rrw > 2048 || !rrh || ssay % ph || rrh % ph || ssay + rrh > 2048) return false;
+@@ -1176,7 +1202,7 @@ bool shape(std::uint64_t buf, std::uint64_t pos, std::uint64_t reg, std::uint32_
+     const std::uint64_t size = static_cast<std::uint64_t>(rrh / ph) * sbw * 8192;
+     if (at + size > kMemorySize) return false;
+     first = static_cast<std::uint32_t>(at);
+-    bytes = static_cast<std::uint32_t>(size);
++    bytes = out = static_cast<std::uint32_t>(size);
+     return true;
+ }
+ 
+@@ -1203,7 +1229,7 @@ struct Slot {
+     std::uint32_t id = 0;
+     bool saved = false, have_real = false;
+     std::uint64_t buf = 0, pos = 0, reg = 0;
+-    std::uint32_t first = 0, bytes = 0;
++    std::uint32_t first = 0, bytes = 0, out = 0;  // out: the bytes the download gives (bytes, but less for a colour trip)
+     std::vector<std::uint8_t> real;
+     std::atomic<std::uint32_t> wanted{0}, ready{0};
+ };
+@@ -1256,8 +1282,8 @@ void decode(std::uint32_t k) {
+     std::vector<std::uint8_t> pages(s.bytes), keep(g_memory + s.first, g_memory + s.first + s.bytes);
+     gpu::trip_read(k, s.bytes, pages.data());
+     std::memcpy(g_memory + s.first, pages.data(), s.bytes);
+-    s.real.assign(s.bytes, 0);
+-    decode_rect(s.buf, s.pos, s.reg, s.real.data(), s.bytes);
++    s.real.assign(s.out, 0);
++    decode_rect(s.buf, s.pos, s.reg, s.real.data(), s.out);
+     std::memcpy(g_memory + s.first, keep.data(), s.bytes);
+     s.have_real = true;
+ }
+@@ -1284,9 +1310,9 @@ void on_download(const Payload &p, std::uint32_t qwords) {
+     s.id = p.id;
+     s.saved = s.have_real = false;
+     s.buf = p.buf, s.pos = p.pos, s.reg = p.reg;
+-    if (!shape(p.buf, p.pos, p.reg, s.first, s.bytes)) s.bytes = qwords * 16;
++    if (!shape(p.buf, p.pos, p.reg, s.first, s.bytes, s.out)) s.bytes = s.out = qwords * 16;
+     const bool same = g_transfer.active && (g_state.trxdir & 3u) == 1 && g_state.bitbltbuf == p.buf && g_state.trxpos == p.pos && g_state.trxreg == p.reg &&
+-                      g_transfer.x == 0 && g_transfer.y == 0 && s.bytes == qwords * 16;
++                      g_transfer.x == 0 && g_transfer.y == 0 && s.out == qwords * 16;
+     if (same && gpu_on() && !cpu_raster() && gpu::trip_supported()) {
+         g_transfer_stale = false;  // the download started by download_source is not needed
+         gpu::trip_save(p.slot % kSlots, s.first, s.bytes);
+@@ -1397,8 +1423,8 @@ void touch(const std::uint8_t *data, std::size_t bytes) {
+ // Emulation side, for a depth download: true when it was left to the drawing thread.
+ bool arm(const DownloadKey &key, std::uint8_t *data, std::uint32_t qwords) {
+     const std::size_t bytes = static_cast<std::size_t>(qwords) * 16;
+-    std::uint32_t first = 0, size = 0;
+-    if (!enabled() || key.offset || !shape(key.buf, key.pos, key.reg, first, size) || size != bytes || !gpu::trip_supported()) return false;
++    std::uint32_t first = 0, size = 0, out = 0;
++    if (!enabled() || key.offset || !shape(key.buf, key.pos, key.reg, first, size, out) || out != bytes || !gpu::trip_supported()) return false;
+     std::uint8_t *lo = data, *hi = data + bytes, *page_lo = page_down(lo), *page_hi = page_up(hi);
+     if (page_lo < g_ram || page_hi > g_ram + kRamSize) return false;
+     static const bool handler = (queue::on_guard_fault(on_fault), true);
+@@ -1443,6 +1469,7 @@ bool arm(const DownloadKey &key, std::uint8_t *data, std::uint32_t qwords) {
+     }
+ }
+ #else
++bool color_on() { return false; }
+ void serve_all() {}
+ void touch(const std::uint8_t *, std::size_t) {}
+ bool arm(const DownloadKey &, std::uint8_t *, std::uint32_t) { return false; }
+@@ -1491,7 +1518,7 @@ std::vector<std::uint8_t> trip_fetch(const TripTicket &ticket) {
+ bool trip_restore(const TripTicket &ticket, std::uint32_t qwc) {
+ #ifdef PS2_GPU
+     trip::Slot &s = trip::g_slots[ticket.slot % trip::kSlots];
+-    if (s.id != ticket.id || !s.saved || static_cast<std::size_t>(qwc) * 16 != s.bytes) return false;
++    if (s.id != ticket.id || !s.saved || s.out != s.bytes || static_cast<std::size_t>(qwc) * 16 != s.bytes) return false;
+     const std::uint64_t buf = g_state.bitbltbuf, pos = g_state.trxpos, reg = g_state.trxreg;
+     const bool same = g_transfer.active && (g_state.trxdir & 3u) == 0 && g_transfer.x == 0 && g_transfer.y == 0 && ((buf >> 32) & 0x3FFFu) == (s.buf & 0x3FFFu) && ((buf >> 48) & 0x3Fu) == ((s.buf >> 16) & 0x3Fu) &&
+                       ((buf >> 56) & 0x3Fu) == ((s.buf >> 24) & 0x3Fu) && ((pos >> 32) & 0x7FFu) == (s.pos & 0x7FFu) && ((pos >> 48) & 0x7FFu) == ((s.pos >> 16) & 0x7FFu) &&
+@@ -1536,7 +1563,8 @@ void read_image(std::uint8_t *data, std::uint32_t qwords) {
+     }
+     const std::size_t bytes = static_cast<std::size_t>(qwords) * 16;
+     const std::uint32_t kind = static_cast<std::uint32_t>(key.buf >> 24) & 0x3Fu;
+-    if ((kind == PSMZ32 || kind == PSMZ16 || kind == PSMZ16S) && trip::arm(key, data, qwords)) return;
++    const bool trip_kind = kind == PSMZ32 || kind == PSMZ16 || kind == PSMZ16S || (trip::color_on() && (kind == PSMCT32 || kind == PSMCT16 || kind == PSMCT16S));
++    if (trip_kind && trip::arm(key, data, qwords)) return;
+     trip::touch(data, bytes);  // a download into memory a depth trip still holds: that one is made right first
+     // A depth buffer is always read as it is now: a game that reads its depth and writes it back (Digital Devil Saga does it in
+     // every frame) would otherwise put the depth of the frame before back and draw against it (lights that are tested against

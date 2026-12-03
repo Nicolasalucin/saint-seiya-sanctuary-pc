@@ -1,0 +1,307 @@
+--- a/runtime/src/gs/queue.hpp
++++ b/runtime/src/gs/queue.hpp
+@@ -7,7 +7,7 @@
+ 
+ namespace ps2::gs::queue {
+ 
+-enum Type : std::uint32_t { kWrap, kGif, kGifReset, kReset, kSoftReset, kVblank, kPresent, kDownload, kVif1, kVif1Write, kVuReset, kState, kVuFence, kDownloadAsync, kPath3Idle, kDownloadTrip, kVif1Act };
++enum Type : std::uint32_t { kWrap, kGif, kGifReset, kReset, kSoftReset, kVblank, kPresent, kDownload, kVif1, kVif1Write, kVuReset, kState, kVuFence, kDownloadAsync, kPath3Idle, kDownloadTrip, kVif1Act, kDownloadSettle };
+ 
+ enum class Role { Emulation, Vu, Render };
+ 
+--- a/runtime/src/gs/gpu/gpu.hpp
++++ b/runtime/src/gs/gpu/gpu.hpp
+@@ -38,6 +38,10 @@
+ void download(std::uint8_t *memory, std::uint32_t offset = 0, std::uint32_t bytes = kMemorySize);
+ bool download_async(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes, std::uint32_t serial);
+ bool finish_download(std::uint32_t serial);
++// Saint Seiya port (F-0048, defer-nonblock): download_pending says whether the async download `serial` is under way; take_download
++// copies its bytes into out (not into memory) and frees it: 1 taken, 0 not mapped yet (wait = false), -1 not there or its map failed.
++bool download_pending(std::uint32_t serial);
++int take_download(std::uint32_t serial, bool wait, std::uint8_t *out);
+ // The depth round trip: trip_save copies graphics memory offset..offset+bytes (every sample) into one of
+ // kTripSlots copies, trip_restore puts it back in place of the upload under way (false, and nothing done, unless that upload has had
+ // no data yet), trip_read gives the copy's bytes as a download would have. trip_supported: the compute path only, not PS2_GPU_HW.
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -5650,6 +5650,27 @@
+     return done;
+ }
+ 
++bool download_pending(std::uint32_t serial) { return g_pending.busy && g_pending.serial == serial; }
++
++int take_download(std::uint32_t serial, bool wait, std::uint8_t *out) {
++    if (!g_pending.busy || g_pending.serial != serial) return -1;
++    if (!g_pending.ready) wgpuDevicePoll(g_device, false, nullptr);
++    if (wait && g_pending.busy && !g_pending.ready) {
++        const bool diagnose = readback_log_enabled();
++        const auto started = std::chrono::steady_clock::now();
++        wt::Scope s(wt::kWait);
++        while (g_pending.busy && !g_pending.ready) pump();
++        if (diagnose) count_readback(-2, g_pending.bytes, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());  // line -2: take_download waited
++    }
++    if (!g_pending.busy) return -1;
++    if (!g_pending.ready) return 0;
++    const void *mapped = wgpuBufferGetConstMappedRange(g_pending.buffer, 0, g_pending.bytes);
++    if (mapped) std::memcpy(out, mapped, g_pending.bytes);
++    wgpuBufferUnmap(g_pending.buffer);
++    g_pending.busy = g_pending.ready = false;
++    return mapped ? 1 : -1;
++}
++
+ void download(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes) {
+     flush_all();
+     if (g_live) hw::live_position(static_cast<std::uint32_t>(g_commands.size())), hw::live_reader(offset, static_cast<std::uint64_t>(offset) + bytes);
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -284,6 +284,7 @@
+ }
+ 
+ #ifdef PS2_GPU
++void settle_parked(int why);  // defer-nonblock, defined after render_read_image
+ std::vector<std::pair<std::uint32_t, std::uint32_t>> g_seen_ranges;
+ std::uint32_t g_transfer_serial = 0, g_stale_first = 0, g_stale_bytes = 0;
+ bool g_transfer_stale = false;
+@@ -297,6 +298,7 @@
+     const std::uint32_t pw = spsm == PSMT8 || spsm == PSMT4 ? 128 : 64, ph = spsm == PSMT4 ? 128 : spsm == PSMT8 || half ? 64 : 32;
+     const std::uint32_t first = page_address(sbp, sbw, x, y, pw, ph);
+     const std::uint32_t end = page_address(sbp, sbw, x + w - 1, y + h - 1, pw, ph) + 8192;
++    settle_parked(0);
+     ++g_transfer_serial;
+     g_transfer_stale = false;
+     if (!w || !h || x + w > 2048 || y + h > 2048 || end > kMemorySize) {
+@@ -576,6 +578,7 @@
+ 
+ void render_reset() {
+ #ifdef PS2_GPU
++    settle_parked(0);
+     g_seen_ranges.clear();
+     g_transfer_stale = false;
+ #endif
+@@ -1124,6 +1127,7 @@
+ void write_image(const std::uint8_t *data, std::uint32_t qwords) { feed_image(data, static_cast<std::size_t>(qwords) * 16); }
+ 
+ std::atomic<std::uint32_t> g_downloads{0};
++std::atomic<std::uint32_t> g_deferred_ready{0};  // defer-nonblock: the last deferred kDownload whose bytes are in its buffer
+ 
+ // The depth round trip (issue #122). Digital Devil Saga reads its whole depth buffer back every frame and later
+ // writes the same bytes back, never looking at them on the EE; waiting for the drawing thread for that was half of its emulation
+@@ -1733,7 +1737,7 @@
+ #endif
+ }
+ 
+-// Deferred downloads (Saint Seiya port, F-0045; armed by the probe hooks of probe_hooks.cpp with PS2_DEFER_8X8=1). The download
++// Deferred downloads (Saint Seiya port, F-0045; armed by the probe hooks of probe_hooks.cpp, on unless PS2_DEFER_8X8=0). The download
+ // defer_next_download() names is posted to the drawing thread like any other kDownload, in its place in the order of drawing, but into
+ // a buffer of its own, and the emulation thread does not wait for it. finish_download() waits for it and copies it into the game's
+ // memory. It must run before anything reads those bytes: the hooks call it where the game reads them, and read_image() and state()
+@@ -1743,6 +1747,7 @@
+     std::uint8_t *dst = nullptr;
+     std::size_t bytes = 0;
+     std::uint32_t ticket = 0;   // served when g_downloads reaches it (kDownload messages are served in order)
++    bool nonblock = false;      // defer-nonblock: its bytes land when g_deferred_ready reaches the ticket, maybe after it is served
+     std::unique_ptr<std::uint8_t[]> data;
+     std::vector<std::uint8_t> before;   // PS2_DEFER_8X8_CHECK=1: the game's bytes when it was posted
+ };
+@@ -1753,8 +1758,13 @@
+ void wait_turn(std::uint32_t ticket) {
+     for (std::uint32_t v; static_cast<std::int32_t>((v = g_downloads.load()) - ticket) < 0;) queue::wait(g_downloads, v, queue::Wait::Download);
+ }
+-std::uint64_t g_deferred = 0, g_finished = 0, g_waited = 0, g_written = 0, g_forced = 0, g_missed = 0;
+-double g_wait_ms = 0;
++std::uint64_t g_deferred = 0, g_finished = 0, g_waited = 0, g_written = 0, g_forced = 0, g_missed = 0, g_asked = 0;
++double g_wait_ms = 0, g_asked_ms = 0;
++// PS2_DEFER_NONBLOCK=0 (F-0048): the drawing thread waits for the deferred download where it stands, as before
++bool nonblock_on() {
++    static const bool on = [] { const char *e = std::getenv("PS2_DEFER_NONBLOCK"); return !(e && e[0] == '0'); }();
++    return on;
++}
+ 
+ bool check() {
+     static const bool on = [] { const char *e = std::getenv("PS2_DEFER_8X8_CHECK"); return e && e[0] == '1'; }();
+@@ -1763,11 +1773,12 @@
+ 
+ void report() {
+     std::fprintf(stderr, "[defer-8x8] deferred %llu, finished %llu (waited in %llu, %.1f ms), written meanwhile %llu%s, forced %llu, "
+-                 "armed but another download %llu, pending %zu (frame %llu)\n",
++                 "armed but another download %llu, pending %zu, nonblock %s asked %llu (%.1f ms) (frame %llu)\n",
+                  static_cast<unsigned long long>(g_deferred), static_cast<unsigned long long>(g_finished),
+                  static_cast<unsigned long long>(g_waited), g_wait_ms, static_cast<unsigned long long>(g_written),
+                  check() ? "" : " (not checked)", static_cast<unsigned long long>(g_forced), static_cast<unsigned long long>(g_missed),
+-                 g_pending.size(), static_cast<unsigned long long>(frames_run()));
++                 g_pending.size(), nonblock_on() ? "on" : "off", static_cast<unsigned long long>(g_asked), g_asked_ms,
++                 static_cast<unsigned long long>(frames_run()));
+ }
+ 
+ void finish(Pending &p) {
+@@ -1778,6 +1789,15 @@
+             queue::wait(g_downloads, v, queue::Wait::Download);
+         g_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+     }
++    // defer-nonblock: served is not yet landed; if its bytes are not there, ask the drawing thread for them (it may be idle) and wait
++    if (p.nonblock && static_cast<std::int32_t>(g_deferred_ready.load() - p.ticket) < 0) {
++        ++g_asked;
++        const auto start = std::chrono::steady_clock::now();
++        queue::post(queue::kDownloadSettle, 0, 0, nullptr, 0);
++        for (std::uint32_t v; static_cast<std::int32_t>((v = g_deferred_ready.load()) - p.ticket) < 0;)
++            queue::wait(g_deferred_ready, v, queue::Wait::Download);
++        g_asked_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++    }
+     if (!p.before.empty() && std::memcmp(p.before.data(), p.dst, p.bytes) != 0) ++g_written;
+     std::memcpy(p.dst, p.data.get(), p.bytes);
+     if (++g_finished % 500 == 0) report();
+@@ -1808,8 +1828,10 @@
+     p.data = std::make_unique<std::uint8_t[]>(p.bytes);
+     if (check()) p.before.assign(dst, dst + p.bytes);
+     const std::uintptr_t target = reinterpret_cast<std::uintptr_t>(p.data.get());
+-    queue::post(queue::kDownload, qwords, 0, &target, sizeof target);
+-    p.ticket = ++g_posted;
++    p.ticket = g_posted + 1;
++    p.nonblock = nonblock_on() && p.ticket != 0;
++    queue::post(queue::kDownload, qwords, p.nonblock ? p.ticket : 0, &target, sizeof target);  // arg1: the ticket, nonblock only
++    g_posted = p.ticket;
+     g_pending.push_back(std::move(p));
+     ++g_deferred;
+     if (g_pending.size() > 64) {   // a game that never reads them: keep the memory bounded (oldest first)
+@@ -1988,6 +2010,87 @@
+     }
+ }
+ 
++#ifdef PS2_GPU
++// defer-nonblock (Saint Seiya port, F-0048). A deferred kDownload (arg1 = its ticket) whose bytes come from the async download that
++// download_source started does not wait for it here: it is parked. The transfer state moves on now exactly as render_read_image
++// moves it (it does not depend on the bytes); the bytes are decoded later from the download's own copy, with the registers and
++// transfer state the download had, so they are the bytes it would have given here. g_memory is put back as it was around that
++// decode: every reader of g_memory in this mode downloads first. Settled at the next download_source (it needs the one async slot),
++// at a reset, at each vblank if mapped, and when the emulation thread asks (kDownloadSettle). Drawing thread only.
++namespace {
++namespace nonblock {
++struct Parked {
++    bool on = false;
++    std::uint8_t *target = nullptr;
++    std::uint32_t qwords = 0, ticket = 0, serial = 0, first = 0, bytes = 0;
++    std::uint64_t bitbltbuf = 0, trxpos = 0, trxreg = 0, trxdir = 0;
++    Transfer transfer;
++    std::uint8_t carry[4] = {};
++    std::size_t carried = 0;
++} g_parked;
++std::uint64_t g_parked_n = 0, g_settled[3] = {}, g_failed = 0;
++std::vector<std::uint8_t> g_bytes, g_saved, g_scratch;
++
++void swap_state(Parked &p) {
++    std::swap(p.bitbltbuf, g_state.bitbltbuf);
++    std::swap(p.trxpos, g_state.trxpos);
++    std::swap(p.trxreg, g_state.trxreg);
++    std::swap(p.trxdir, g_state.trxdir);
++    std::swap(p.transfer, g_transfer);
++    for (int i = 0; i < 4; ++i) std::swap(p.carry[i], g_carry[i]);
++    std::swap(p.carried, g_carried);
++}
++
++bool park(std::uintptr_t target, std::uint32_t qwords, std::uint32_t ticket) {
++    if (!g_transfer_stale || !gpu::download_pending(g_transfer_serial)) return false;
++    Parked &p = g_parked;
++    p.target = reinterpret_cast<std::uint8_t *>(target);
++    p.qwords = qwords;
++    p.ticket = ticket;
++    p.serial = g_transfer_serial;
++    p.first = g_stale_first;
++    p.bytes = g_stale_bytes;
++    p.bitbltbuf = g_state.bitbltbuf, p.trxpos = g_state.trxpos, p.trxreg = g_state.trxreg, p.trxdir = g_state.trxdir;
++    p.transfer = g_transfer;
++    std::memcpy(p.carry, g_carry, sizeof p.carry);
++    p.carried = g_carried;
++    g_transfer_stale = false;
++    g_scratch.resize(static_cast<std::size_t>(qwords) * 16);
++    render_read_image(g_scratch.data(), qwords);  // only to move the transfer on; its bytes are not used
++    p.on = true;
++    ++g_parked_n;
++    return true;
++}
++}  // namespace nonblock
++
++// why: 0 must land now (waits), 1 vblank (only if mapped already), 2 the emulation thread asked (waits)
++void settle_parked(int why) {
++    using namespace nonblock;
++    Parked &p = g_parked;
++    if (!p.on) return;
++    g_bytes.resize(p.bytes);
++    const int got = gpu::take_download(p.serial, why != 1, g_bytes.data());
++    if (got == 0) return;
++    g_saved.assign(g_memory + p.first, g_memory + p.first + p.bytes);
++    if (got > 0) std::memcpy(g_memory + p.first, g_bytes.data(), p.bytes);
++    else ++g_failed, gpu::download(g_memory, p.first, p.bytes);  // as exact_download does when the async one is gone (later bytes)
++    swap_state(p);
++    render_read_image(p.target, p.qwords);
++    swap_state(p);
++    std::memcpy(g_memory + p.first, g_saved.data(), p.bytes);
++    p.on = false;
++    ++g_settled[why];
++    g_deferred_ready.store(p.ticket);
++    queue::notify(g_deferred_ready);
++    if (g_parked_n % 500 == 0)
++        std::fprintf(stderr, "[defer-nonblock] parked %llu, settled at a download %llu, at a vblank %llu, asked %llu, async gone %llu\n",
++                     static_cast<unsigned long long>(g_parked_n), static_cast<unsigned long long>(g_settled[0]),
++                     static_cast<unsigned long long>(g_settled[1]), static_cast<unsigned long long>(g_settled[2]),
++                     static_cast<unsigned long long>(g_failed));
++}
++}  // namespace
++#endif
++
+ std::uint64_t read_privileged(std::uint32_t address) {
+     // CSR and SIGLBLID show PATH1's SIGNAL, FINISH and LABEL: in a run that uses them, what VU1 kicked before this read is in them (gif.hpp)
+     if (gif::path1_live() && ((address & 0x1FFFu) == 0x1000 || (address & 0x1FFFu) == 0x1080)) gif::deliver_path1_live();
+@@ -2311,6 +2414,12 @@
+             trace::frame_start(h.arg0);
+ #ifdef PS2_GPU
+             if (gpu_on()) gpu::flush();
++            settle_parked(1);
++#endif
++            break;
++        case queue::kDownloadSettle:
++#ifdef PS2_GPU
++            settle_parked(2);
+ #endif
+             break;
+         case queue::kPresent: {
+@@ -2325,8 +2434,20 @@
+         case queue::kDownload: {
+             std::uintptr_t target;
+             std::memcpy(&target, payload, sizeof target);
++#ifdef PS2_GPU
++            settle_parked(0);  // normally done already by download_source
++            if (h.arg1 && nonblock::park(target, h.arg0, h.arg1)) {
++                g_downloads.fetch_add(1);
++                queue::notify(g_downloads);
++                break;
++            }
++#endif
+             exact_download();
+             render_read_image(reinterpret_cast<std::uint8_t *>(target), h.arg0);
++            if (h.arg1) {  // a deferred one not parked: its bytes are in place now
++                g_deferred_ready.store(h.arg1);
++                queue::notify(g_deferred_ready);
++            }
+             g_downloads.fetch_add(1);
+             queue::notify(g_downloads);
+             break;
+--- a/runtime/src/probe_hooks.cpp
++++ b/runtime/src/probe_hooks.cpp
+@@ -2,7 +2,7 @@
+ // (dispatch.cpp); probe() first asks probe_hook(), which acts at the addresses it knows and keeps probe() from printing there.
+ //
+ // Saint Seiya: The Sanctuary (SLES-53201) reads one 8x8 rectangle of the depth buffer for its lens flare and glow, and uses one pixel
+-// of it only in the next call (docs/re/FINDINGS.md, F-0045). With PS2_DEFER_8X8=1 that download is not waited for:
++// of it only in the next call (docs/re/FINDINGS.md, F-0045). By default (PS2_DEFER_8X8=0 turns it off, F-0049) that download is not waited for:
+ //   0x003136F0 (the store-image method; a0 = the transfer, its destination at a0 + 0x80): the next download into it is deferred.
+ //   0x00159AD0 (the reader; a0 = the object, half (a0[0x38] ^ 1) * 0x1C, its buffer at half + 0): that buffer is finished first.
+ //   0x00159D60 (frees a half's buffer; a0 = the half): finished first, so that it never lands in freed memory.
+@@ -17,7 +17,7 @@
+ namespace ps2 {
+ 
+ bool probe_hook(Cpu &c, std::uint32_t pc) {
+-    static const bool on = [] { const char *e = std::getenv("PS2_DEFER_8X8"); return e && e[0] == '1'; }();
++    static const bool on = [] { const char *e = std::getenv("PS2_DEFER_8X8"); return !(e && e[0] == '0'); }();   // on by default (F-0049); PS2_DEFER_8X8=0 turns it off
+     const std::uint32_t a0 = c.r[4].w[0];
+     switch (pc) {
+     case 0x003136F0u:

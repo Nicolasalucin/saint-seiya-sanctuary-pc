@@ -1,0 +1,165 @@
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -908,13 +908,25 @@
+ std::unordered_map<std::uint64_t, std::uint32_t> g_cache_seen;
+ std::uint32_t g_cache_head = 0;
+ std::uint64_t g_serial = 1;
+-namespace submit_early {  // patch 19 (submit-early): PS2_GPU_SUBMIT_EVERY=N sends the queue to the GPU every N draws
++namespace submit_early {  // patch 19 (submit-early): PS2_GPU_SUBMIT_EVERY=N sends the queue to the GPU every N draws (default 2000 since F-0085, 0 = off)
+ std::uint32_t g_since = 0;
+ std::uint64_t g_submits = 0, g_early = 0, g_draws = 0;
++// natural-cut (F-0084): the early submit waits for the next place where the batcher closes a batch itself (emit_all inside draw), so no open batch is split;
++// g_in_draw is true only in the part of draw() after its flush_image(), where no upload is in flight
++bool g_pending = false, g_in_draw = false;
++// F-0085: early submits help only where the emulation waits for the GPU, i.e. where a download (readback) sits on the critical path; with none,
++// in Hyoga, they only made the GPU the bottleneck (-40 %) and let the queue grow without bound. So a cut is allowed only when a download was
++// requested within the last PS2_SUBMIT_EARLY_WINDOW frames (default 4); PS2_SUBMIT_EARLY_ALWAYS=1 cuts everywhere.
++std::uint64_t g_last_download = ~0ull;
++bool recent_download(std::uint64_t frame) {
++    static const bool always = std::getenv("PS2_SUBMIT_EARLY_ALWAYS") != nullptr;
++    static const std::uint64_t window = [] { const char *e = std::getenv("PS2_SUBMIT_EARLY_WINDOW"); return e ? static_cast<std::uint64_t>(std::atoll(e)) : 4ull; }();
++    return always || (g_last_download != ~0ull && frame >= g_last_download && frame - g_last_download <= window);
++}
+ std::uint32_t every() {
+     static const std::uint32_t n = [] {
+         const char *e = std::getenv("PS2_GPU_SUBMIT_EVERY");
+-        return e ? static_cast<std::uint32_t>(std::strtoul(e, nullptr, 10)) : 0u;
++        return e ? static_cast<std::uint32_t>(std::strtoul(e, nullptr, 10)) : 2000u;  // F-0085: on by default; PS2_GPU_SUBMIT_EVERY=0 turns it off
+     }();
+     return n;
+ }
+@@ -3242,9 +3254,24 @@
+     if (hwcache::g_on) hwcache::pending_clear();
+ }
+ 
++void submit(WGPUTextureView present_view);
++void early_backpressure();
++
+ void emit_all() {
+     emit_pre();
+     flush_batch();
++    if (submit_early::g_pending && submit_early::g_in_draw) {  // the batcher has just closed a batch: nothing is open, no shape is cut off from its batch's snapshot
++        submit_early::g_pending = false;
++        ++submit_early::g_early;
++#ifdef PS2_COST_DIAG
++        {
++            static const bool log = std::getenv("PS2_CUT_LOG") != nullptr;
++            if (log) std::fprintf(stderr, "[cut] frame %llu natural\n", static_cast<unsigned long long>(frame_count()));
++        }
++#endif
++        submit(nullptr);
++        early_backpressure();
++    }
+ }
+ 
+ void queue_pre(const PreOp &op) {
+@@ -3371,6 +3398,20 @@
+     while (!flag) pump();
+ }
+ 
++// F-0085: bound the number of early submits the GPU has not finished. Nothing else drains the queue in a run without captures or downloads
++// (Hyoga has no 8x8 download): without a bound the device was lost around frame 6900 with PS2_GPU_SUBMIT_EVERY=2000. PS2_SUBMIT_EARLY_INFLIGHT=N (default 8; 0 = no bound).
++std::atomic<int> g_early_inflight{0};
++void early_backpressure() {
++    static const int limit = [] { const char *e = std::getenv("PS2_SUBMIT_EARLY_INFLIGHT"); return e ? std::atoi(e) : 8; }();
++    if (limit <= 0) return;
++    WGPUQueueWorkDoneCallbackInfo cb = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
++    cb.mode = WGPUCallbackMode_AllowProcessEvents;
++    cb.callback = [](WGPUQueueWorkDoneStatus, WGPUStringView, void *, void *) { g_early_inflight.fetch_sub(1, std::memory_order_release); };
++    g_early_inflight.fetch_add(1, std::memory_order_relaxed);
++    wgpuQueueOnSubmittedWorkDone(g_queue, cb);
++    while (g_early_inflight.load(std::memory_order_acquire) > limit) pump();
++}
++
+ void query_mapped(WGPUMapAsyncStatus status, WGPUStringView, void *, void *) {
+     if (status == WGPUMapAsyncStatus_Success) g_query_ready = true;
+     else g_query_pending = false;
+@@ -3709,7 +3750,7 @@
+     g_commands.clear();
+     g_command_info.clear();
+     ++g_serial;
+-    submit_early::g_since = 0, ++submit_early::g_submits;
++    submit_early::g_since = 0, ++submit_early::g_submits, submit_early::g_pending = false;
+     g_param_records.clear();
+     g_arena.clear();
+     g_shapes.restart();
+@@ -3936,7 +3977,7 @@
+     g_commands.clear();
+     g_command_info.clear();
+     ++g_serial;
+-    submit_early::g_since = 0, ++submit_early::g_submits;
++    submit_early::g_since = 0, ++submit_early::g_submits, submit_early::g_pending = false;
+     g_param_records.clear();
+     g_arena.clear();
+     g_shapes.restart();
+@@ -5265,15 +5306,41 @@
+     return true;
+ }
+ 
++// F-0084: would a cut now split an open batch whose shapes read memory the batch writes (served from the pre-batch snapshot of snapshot_batch)?
++bool open_batch_snapshot_risk() {
++    const Batch &b = g_batch;
++    if (b.prims.empty() || g_batch_reads.empty()) return false;
++    const Range fb = pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy);
++    const Range z = pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy);
++    for (const Range &t : g_batch_reads)
++        if (t.overlaps(fb.lo, fb.hi) || (b.zwrite && t.overlaps(z.lo, z.hi))) return true;
++    return false;
++}
++
+ void draw(const State &st, const Vertex *v, int count) {
+     ++submit_early::g_draws;
+-    if (const std::uint32_t every = submit_early::every(); every && ++submit_early::g_since > every) {
+-        ++submit_early::g_early;
+-        flush_all();
+-        submit();  // resets g_since to 0
+-        submit_early::g_since = 1;
++    if (const std::uint32_t every = submit_early::every(); every && ++submit_early::g_since > every && submit_early::recent_download(frame_count())) {
++        if (open_batch_snapshot_risk()) {
++            submit_early::g_pending = true;  // an open batch reads memory it writes: wait for the batcher to close it (emit_all)
++        } else {
++            ++submit_early::g_early;
++#ifdef PS2_COST_DIAG
++            {
++                static const bool log = std::getenv("PS2_CUT_LOG") != nullptr;
++                if (log) std::fprintf(stderr, "[cut] frame %llu immediate\n", static_cast<unsigned long long>(frame_count()));
++            }
++#endif
++            flush_all();
++            submit();  // resets g_since to 0
++            submit_early::g_since = 1;
++            early_backpressure();
++        }
+     }
+     if (g_image.active && !g_image.pending.empty()) flush_image();
++    struct InDraw {  // submit-early may send only from here on: the upload (if any) has been queued, so no PreOp is in flight
++        InDraw() { submit_early::g_in_draw = true; }
++        ~InDraw() { submit_early::g_in_draw = false; }
++    } in_draw;
+     std::uint64_t attr = st.prim;
+     if (!(st.prmodecont & 1u)) attr = (st.prim & 7u) | (st.prmode & ~7ull);
+     const std::uint32_t prim = static_cast<std::uint32_t>(st.prim) & 7u;
+@@ -5750,6 +5817,7 @@
+ }
+ 
+ bool download_async(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes, std::uint32_t serial) {
++    submit_early::g_last_download = frame_count();
+     collect_download();
+     if (g_pending.busy) return false;
+     if (g_pending.capacity < bytes) {
+@@ -5802,6 +5870,7 @@
+ bool download_pending(std::uint32_t serial) { return g_pending.busy && g_pending.serial == serial; }
+ 
+ int take_download(std::uint32_t serial, bool wait, std::uint8_t *out) {
++    submit_early::g_last_download = frame_count();
+     if (!g_pending.busy || g_pending.serial != serial) return -1;
+     if (!g_pending.ready) wgpuDevicePoll(g_device, false, nullptr);
+     if (wait && g_pending.busy && !g_pending.ready) {
+@@ -5821,6 +5890,7 @@
+ }
+ 
+ void download(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes) {
++    submit_early::g_last_download = frame_count();
+     flush_all();
+     if (g_live) hw::live_position(static_cast<std::uint32_t>(g_commands.size())), hw::live_reader(offset, static_cast<std::uint64_t>(offset) + bytes);
+     if (g_scale == 1) {

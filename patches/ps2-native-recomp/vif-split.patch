@@ -1,0 +1,47 @@
+diff --git a/runtime/src/gs/gif.cpp b/runtime/src/gs/gif.cpp
+index 8d3a89c..e42a1c4 100644
+--- a/runtime/src/gs/gif.cpp
++++ b/runtime/src/gs/gif.cpp
+@@ -595,6 +595,7 @@ void write(std::uint32_t a, std::uint32_t v) {
+ 
+ void vif1_idle() {
+     if (!hold_here()) {
++        vif::idle_split();
+         gs::queue::vu().post(gs::queue::kPath3Idle, 0, 0, nullptr, 0);
+         return;
+     }
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index f7cd480..da283ea 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -1046,6 +1046,7 @@ void run_vu_thread() {
+         while (in.peek(h, payload)) {
+             switch (h.type) {
+             case gs::queue::kVif1: vif::transfer_words(1, reinterpret_cast<const std::uint32_t *>(payload), h.arg0); break;
++            case gs::queue::kVif1Act: vif::apply_action(h.arg0, h.arg1, payload, h.bytes); break;
+             case gs::queue::kVif1Write: vif::write(1, h.arg0, h.arg1); break;
+             case gs::queue::kGif: gif::transfer(static_cast<int>(h.arg0), payload, h.arg1); break;
+             case gs::queue::kPath3Idle: gif::vif1_idle(); break;
+@@ -1066,7 +1067,7 @@ void run_vu_thread() {
+             default: gs::queue::render().post(static_cast<gs::queue::Type>(h.type), h.arg0, h.arg1, payload, h.bytes); break;
+             }
+             in.pop(h);
+-            if (batch == 1 || (h.type != gs::queue::kVif1 && h.type != gs::queue::kVif1Write && h.type != gs::queue::kGif && h.type != gs::queue::kPath3Idle)) {
++            if (batch == 1 || (h.type != gs::queue::kVif1 && h.type != gs::queue::kVif1Act && h.type != gs::queue::kVif1Write && h.type != gs::queue::kGif && h.type != gs::queue::kPath3Idle)) {
+                 out.flush();
+                 if (batch) out.hold();
+             }
+diff --git a/runtime/src/vif.hpp b/runtime/src/vif.hpp
+index e32c1da..4d03fa1 100644
+--- a/runtime/src/vif.hpp
++++ b/runtime/src/vif.hpp
+@@ -31,5 +31,9 @@ bool stalled(int unit);
+ std::uint32_t read(int unit, std::uint32_t reg);
+ void write(int unit, std::uint32_t reg, std::uint32_t value);
+ void flush(int unit);
++// PS2_VIF_SPLIT=1: the vector thread's side of an action the emulation thread decoded from the VIF1 stream (vif.cpp, act_*).
++// PS2_VIF_SPLIT=1: VIF1 went idle (gif::vif1_idle on the emulation thread): a held program start goes out before the idle message.
++void idle_split();
++void apply_action(std::uint32_t kind, std::uint32_t arg, const std::uint8_t *payload, std::uint32_t bytes);
+ 
+ }

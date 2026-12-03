@@ -1,0 +1,66 @@
+--- a/runtime/src/gs/queue.hpp
++++ b/runtime/src/gs/queue.hpp
+@@ -102,6 +102,9 @@
+ // possible. False where the system has no guards (then nothing was changed).
+ bool guard(void *at, std::size_t bytes, bool on);
+ void on_guard_fault(bool (*handler)(std::uintptr_t address));
++// The host instruction (offset from the executable's base) and kind (0 read, 1 write) of the guard fault this thread is in (PS2_TRIP_WHO diagnostics, F-0044).
++std::uintptr_t guard_fault_pc();
++unsigned guard_fault_kind();
+ std::size_t guard_page();
+ Ring &render();
+ Ring &vu();
+--- a/runtime/src/gs/queue.cpp
++++ b/runtime/src/gs/queue.cpp
+@@ -558,9 +558,13 @@
+ // says no and the caller takes the waiting path.
+ namespace {
+ bool (*g_guard_handler)(std::uintptr_t) = nullptr;
++thread_local std::uintptr_t g_fault_pc = 0;
++thread_local unsigned g_fault_kind = 0;
+ #if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+ LONG CALLBACK guard_fault(EXCEPTION_POINTERS *e) {
+     if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || e->ExceptionRecord->NumberParameters < 2 || !g_guard_handler) return EXCEPTION_CONTINUE_SEARCH;
++    g_fault_pc = static_cast<std::uintptr_t>(e->ContextRecord->Rip) - reinterpret_cast<std::uintptr_t>(GetModuleHandleA(nullptr));  // offset in ps2run
++    g_fault_kind = static_cast<unsigned>(e->ExceptionRecord->ExceptionInformation[0]);
+     return g_guard_handler(static_cast<std::uintptr_t>(e->ExceptionRecord->ExceptionInformation[1])) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+ }
+ #endif
+@@ -580,6 +584,8 @@
+ }
+ 
+ void on_guard_fault(bool (*handler)(std::uintptr_t address)) { g_guard_handler = handler; }
++std::uintptr_t guard_fault_pc() { return g_fault_pc; }
++unsigned guard_fault_kind() { return g_fault_kind; }
+ 
+ std::size_t guard_page() { return 4096; }
+ 
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -1399,8 +1399,25 @@
+ bool on_fault(std::uintptr_t address) {
+     const std::uintptr_t ram = reinterpret_cast<std::uintptr_t>(g_ram);
+     if (address < ram || address >= ram + kRamSize) return false;
+-    g_counts.touches.fetch_add(1);
++    const std::uint32_t touch_n = g_counts.touches.fetch_add(1);
+     const auto covers = [&](const Armed &a) { return address >= reinterpret_cast<std::uintptr_t>(a.page_lo) && address < reinterpret_cast<std::uintptr_t>(a.page_hi); };
++    // PS2_TRIP_WHO=1 (diagnostics, F-0044): who touches a guarded download first. The first 40 touches and then one in 500: the touched
++    // address and the download's bytes as offsets in main memory, read or write, the thread, and the host instruction as an offset
++    // in the executable (to look up offline).
++    static const bool who = [] { const char *v = std::getenv("PS2_TRIP_WHO"); return v && std::atoi(v) != 0; }();
++    if (who && (touch_n < 40 || touch_n % 500 == 0)) {
++        std::uintptr_t lo = 0, hi = 0;
++        {
++            std::lock_guard lock(g_mutex);
++            for (const Armed &a : g_armed)
++                if (a.state.load() != kFree && covers(a)) { lo = reinterpret_cast<std::uintptr_t>(a.lo.load()) - ram; hi = reinterpret_cast<std::uintptr_t>(a.hi.load()) - ram; }
++        }
++        const int role = static_cast<int>(queue::role());
++        std::fprintf(stderr, "[trip-who] touch %u frame %llu: 0x%08llx %s, download 0x%08llx..0x%08llx, thread %s, host ps2run+0x%llx\n", touch_n,
++                     static_cast<unsigned long long>(frame_count()), static_cast<unsigned long long>(address - ram), queue::guard_fault_kind() ? "write" : "read",
++                     static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi), role == 0 ? "emulation" : role == 1 ? "vu" : "render",
++                     static_cast<unsigned long long>(queue::guard_fault_pc()));
++    }
+     for (;;) {
+         resolve(covers);
+         std::lock_guard lock(g_mutex);

@@ -1,0 +1,104 @@
+--- a/runtime/src/gs/queue.hpp
++++ b/runtime/src/gs/queue.hpp
+@@ -28,7 +28,8 @@
+     bool empty() const { return head_.load(std::memory_order_acquire) == tail_.load(std::memory_order_acquire); }
+     // defer-depth (patch 20, a log): published but not yet consumed; and, read by the producer thread only, written but not yet published
+     std::uint64_t queued_bytes() const { return head_.load(std::memory_order_acquire) - tail_.load(std::memory_order_acquire); }
+-    std::uint64_t unpublished_bytes() const { return write_ - head_.load(std::memory_order_relaxed); }  // everything published is done (a message is popped after its work)
++    std::uint64_t unpublished_bytes() const { return write_ - head_.load(std::memory_order_relaxed); }
++    void poke();  // settle-fast (patch 21): wakes a sleeping consumer without posting anything (any thread)  // everything published is done (a message is popped after its work)
+     void post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes);
+     // A batch on the producer side: posts after hold() are written at once but published together, at flush() (or when kBatchBytes
+     // have gathered, or before the producer waits for space). Only the producer calls these; a ring nobody holds publishes every post.
+--- a/runtime/src/gs/queue.cpp
++++ b/runtime/src/gs/queue.cpp
+@@ -128,6 +128,14 @@
+     if (t0) note_wait(why, now_ns() - t0);
+ }
+ 
++void notify(std::atomic<std::uint32_t> &value);
++// settle-fast (patch 21): wait_for_work sleeps on posted_ unless it changed since it looked, so a bump plus a wake gets it up; a poke that
++// lands before the consumer reads posted_ is not seen until its timeout (4 ms in the hosts), the same as a missed vblank settle
++void Ring::poke() {
++    posted_.fetch_add(1, std::memory_order_seq_cst);
++    notify(posted_);
++}
++
+ void notify(std::atomic<std::uint32_t> &value) {
+ #ifdef __EMSCRIPTEN__
+     emscripten_futex_wake(&value, INT_MAX);
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -1128,6 +1128,13 @@
+ 
+ std::atomic<std::uint32_t> g_downloads{0};
+ std::atomic<std::uint32_t> g_deferred_ready{0};  // defer-nonblock: the last deferred kDownload whose bytes are in its buffer
++// settle-fast (patch 21): by default (PS2_DEFER_SETTLE_FAST=0 turns it off), the emulation thread asks for the parked bytes with this flag instead of kDownloadSettle
++std::atomic<std::uint32_t> g_settle_ask{0};
++std::uint64_t g_settle_fast_n[3] = {};  // drawing thread: settled at the start of render_pending, between messages, flag found with nothing parked
++bool settle_fast() {
++    static const bool on = [] { const char *e = std::getenv("PS2_DEFER_SETTLE_FAST"); return !(e && e[0] == '0'); }();  // on by default (F-0053); =0 turns it off
++    return on;
++}
+ 
+ // The depth round trip (issue #122). Digital Devil Saga reads its whole depth buffer back every frame and later
+ // writes the same bytes back, never looking at them on the EE; waiting for the drawing thread for that was half of its emulation
+@@ -1822,15 +1829,26 @@
+         ++g_asked;
+         if (depth::on()) depth::g_asked.add();
+         const auto start = std::chrono::steady_clock::now();
+-        queue::post(queue::kDownloadSettle, 0, 0, nullptr, 0);
++        if (settle_fast()) {
++            g_settle_ask.store(1, std::memory_order_seq_cst);
++            queue::render().poke();
++        } else {
++            queue::post(queue::kDownloadSettle, 0, 0, nullptr, 0);
++        }
+         for (std::uint32_t v; static_cast<std::int32_t>((v = g_deferred_ready.load()) - p.ticket) < 0;)
+             queue::wait(g_deferred_ready, v, queue::Wait::Download);
+         g_asked_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+     }
+     if (!p.before.empty() && std::memcmp(p.before.data(), p.dst, p.bytes) != 0) ++g_written;
+     std::memcpy(p.dst, p.data.get(), p.bytes);
++    // defer-hash (patch 21): PS2_DEFER_HASH=1, a hash of every delivered download, to compare two runs
++    static const bool hash_on = [] { const char *e = std::getenv("PS2_DEFER_HASH"); return e && e[0] == '1'; }();
++    static std::uint64_t hash = 1469598103934665603ull;
++    if (hash_on)
++        for (std::size_t i = 0; i < p.bytes; ++i) hash = (hash ^ p.data[i]) * 1099511628211ull;
+     if (++g_finished % 500 == 0) {
+         report();
++        if (hash_on) std::fprintf(stderr, "[defer-hash] %llu downloads: %016llx\n", static_cast<unsigned long long>(g_finished), static_cast<unsigned long long>(hash));
+         if (depth::on()) depth::g_served.print("served-wait"), depth::g_asked.print("bytes-wait"), depth::g_served = {}, depth::g_asked = {};
+     }
+ }
+@@ -2423,9 +2441,30 @@
+     trip::g_cur_message.store(trip::kNoMessage, std::memory_order_relaxed);
+ #endif
+     trip::serve_all();
++#ifdef PS2_GPU
++    // settle-fast (patch 21): the emulation thread is waiting for the parked 8x8 bytes; settle them now (waiting for the card if needed)
++    const auto serve_settle = [](bool wait) {
++        if (!g_settle_ask.load(std::memory_order_acquire)) return;
++        const bool was = nonblock::g_parked.on;
++        settle_parked(wait ? 2 : 1);
++        if (!nonblock::g_parked.on) {
++            g_settle_ask.store(0, std::memory_order_relaxed);
++            ++g_settle_fast_n[!was ? 2 : wait ? 0 : 1];
++            const std::uint64_t all = g_settle_fast_n[0] + g_settle_fast_n[1] + g_settle_fast_n[2];
++            if (all % 500 == 0)
++                std::fprintf(stderr, "[settle-fast] %llu asks: settled at the start %llu, between messages %llu, nothing parked %llu\n",
++                             static_cast<unsigned long long>(all), static_cast<unsigned long long>(g_settle_fast_n[0]),
++                             static_cast<unsigned long long>(g_settle_fast_n[1]), static_cast<unsigned long long>(g_settle_fast_n[2]));
++        }
++    };
++    serve_settle(true);
++#endif
+     for (std::uint32_t n = 1; queue::render().peek(h, payload); ++n) {
+         trip::serve_all();  // a thread that touched a depth download's memory waits for its bytes
+ #ifdef PS2_GPU
++        serve_settle(false);
++#endif
++#ifdef PS2_GPU
+         trip::g_cur_message.store(h.type, std::memory_order_relaxed);
+ #endif
+         if (!(n & 7u) && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > budget_ms) return Rendered::busy;

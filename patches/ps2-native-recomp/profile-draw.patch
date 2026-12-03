@@ -1,0 +1,70 @@
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -681,6 +681,20 @@
+         std::thread(ps2::run_vu_thread).detach();
+ #endif
+     }
++#ifdef PS2_PROFILE
++    // PS2_PROFILE_DRAW=<file> (experiment): the sampling profiler (PS2_PROFILE_FROM / PS2_PROFILE_TO) watches this thread, the drawing one
++    // (the render_pending loop below), instead of the emulation thread. Started here, before the emulation thread exists, so the vblank
++    // callback it chains is in place first. The profiler follows one thread only: not together with PS2_PROFILE or PS2_PROFILE_VU.
++    const char *draw_profile = std::getenv("PS2_PROFILE_DRAW");
++    if (draw_profile && (std::getenv("PS2_PROFILE_VU") || std::getenv("PS2_PROFILE"))) {
++        std::fprintf(stderr, "[profile] PS2_PROFILE_DRAW with PS2_PROFILE or PS2_PROFILE_VU: the drawing thread is not profiled\n");
++        draw_profile = nullptr;
++    }
++    if (draw_profile) {
++        const char *draw_from = std::getenv("PS2_PROFILE_FROM");
++        start_profile(draw_from ? std::strtoull(draw_from, nullptr, 10) : 0);
++    }
++#endif
+     std::atomic<bool> done{false};
+     int result = 0;
+     ps2::host::BigStackThread emulation([&] {
+@@ -706,6 +720,7 @@
+     emulation.join();
+ #ifdef PS2_PROFILE
+     if (const char *vu_profile = std::getenv("PS2_PROFILE_VU")) write_profile(vu_profile);
++    if (draw_profile) write_profile(draw_profile);
+ #endif
+     std::fflush(nullptr);
+     std::_Exit(result);
+--- a/host/profile_win.cpp
++++ b/host/profile_win.cpp
+@@ -4,7 +4,7 @@
+ //
+ // A helper thread stops the emulation thread about every millisecond, reads where it is (the instruction pointer and
+ // the word on top of the stack, which is the caller when the thread sits at the start of a library function) and lets
+-// it go on. Only the thread that called start_profile is sampled; the GPU and VU threads are not.
++// it go on. Only one thread is sampled: the emulation thread, or (PS2_PROFILE_VU / PS2_PROFILE_DRAW) the one that called start_profile.
+ 
+ #include "profile.hpp"
+ 
+@@ -38,7 +38,7 @@
+ 
+ constexpr std::size_t kMaxSamples = 1'000'000;  // 16 MB; about 15 minutes of sampling, later samples are dropped
+ HANDLE g_target = nullptr;
+-HANDLE g_caller = nullptr;  // PS2_PROFILE_VU (experiment): the thread that called start_profile, kept so arm() (run later from the vblank callback, on the
++HANDLE g_caller = nullptr;  // PS2_PROFILE_VU / PS2_PROFILE_DRAW (experiment): the thread that called start_profile, kept so arm() (run later from the vblank callback, on the
+                             // emulation thread) samples that thread and not the one it runs on
+ std::atomic<bool> g_running{false};
+ std::thread g_thread;
+@@ -247,7 +247,7 @@
+ // profiled alone (the God of War II film: its in-engine part, the full-motion video and what follows have different limits).
+ void start_profile(std::uint64_t from_frame) {
+     g_from = from_frame;
+-    if (std::getenv("PS2_PROFILE_VU") &&
++    if ((std::getenv("PS2_PROFILE_VU") || std::getenv("PS2_PROFILE_DRAW")) &&
+         !DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_caller,
+                          THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0))
+         std::fprintf(stderr, "[profile] cannot open the calling thread (error %lu)\n", GetLastError());
+@@ -306,7 +306,8 @@
+         return v;
+     };
+     const auto percent = [&](std::uint64_t n) { return total ? 100.0 * static_cast<double>(n) / static_cast<double>(total) : 0.0; };
+-    std::fprintf(f, "# %zu samples of the emulation thread (about one per millisecond of wall time), %llu of them inside ps2run.exe\n", total,
++    const char *who = std::getenv("PS2_PROFILE_VU") ? "VU" : std::getenv("PS2_PROFILE_DRAW") ? "drawing" : "emulation";
++    std::fprintf(f, "# %zu samples of the %s thread (about one per millisecond of wall time), %llu of them inside ps2run.exe\n", total, who,
+                  static_cast<unsigned long long>(in_program));
+     std::fprintf(f, "# percent of all samples, samples, function\n\n# where the thread was, in ps2run.exe\n");
+     std::size_t shown = 0;

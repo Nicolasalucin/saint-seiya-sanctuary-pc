@@ -1,0 +1,134 @@
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -5670,8 +5670,45 @@
+     WGPUBuffer buffer = nullptr;
+     std::uint64_t capacity = 0;
+     std::uint32_t scale = 1;  // the internal scale it was taken at (the quick menu can change it between a save and a read)
++    // PS2_TRIP_ASYNC: a mappable copy of the same bytes, its map asked for right after trip_save's submit
++    WGPUBuffer staging = nullptr;
++    std::uint64_t staging_capacity = 0, staged = 0;  // staged: the bytes the pending or done map covers (0: none)
++    WGPUSubmissionIndex index = 0;                    // the submit holding the copy into staging
++    std::atomic<int> map{0};                          // 0 none, 1 asked, 2 mapped, 3 failed
+ } g_trip[kTripSlots];
+ 
++// PS2_TRIP_ASYNC=1 (experiment, F-0044): trip_save also copies the bytes into a mappable buffer and asks for its map at once, so
++// trip_read waits only for that copy's submit, not for everything sent since. PS2_TRIP_ASYNC_CHECK=1 also reads them the old way
++// and counts the reads whose bytes differ.
++bool trip_async_on() {
++    static const bool on = [] { const char *v = std::getenv("PS2_TRIP_ASYNC"); return v && std::atoi(v) != 0; }();
++    return on;
++}
++bool trip_async_check() {
++    static const bool on = [] { const char *v = std::getenv("PS2_TRIP_ASYNC_CHECK"); return v && std::atoi(v) != 0; }();
++    return on;
++}
++struct TripAsyncCounts {
++    std::uint64_t reads = 0, mapped_already = 0, checked = 0, differ = 0, fallback = 0;
++    double wait_ms = 0;
++} g_trip_async;
++
++// Waits for slot t's map (only for the submit that holds its copy), then drops it; returns whether it mapped.
++bool trip_finish_map(TripCopy &t, std::uint32_t *out_words, std::uint64_t bytes, bool *was_ready) {
++    if (t.map.load(std::memory_order_acquire) == 1) wgpuDevicePoll(g_device, false, nullptr);
++    if (was_ready) *was_ready = t.map.load(std::memory_order_acquire) != 1;
++    while (t.map.load(std::memory_order_acquire) == 1) wgpuDevicePoll(g_device, true, &t.index);
++    const bool ok = t.map.load(std::memory_order_acquire) == 2;
++    if (ok && out_words) {
++        const void *mapped = wgpuBufferGetConstMappedRange(t.staging, 0, bytes);
++        if (mapped) std::memcpy(out_words, mapped, bytes);
++    }
++    if (ok) wgpuBufferUnmap(t.staging);
++    t.map.store(0, std::memory_order_release);
++    t.staged = 0;
++    return ok;
++}
++
+ void copy_buffer(WGPUBuffer from, std::uint64_t from_offset, WGPUBuffer to, std::uint64_t to_offset, std::uint64_t bytes) {
+     flush_all();
+     submit();
+@@ -5696,7 +5733,36 @@
+         t.capacity = size;
+     }
+     t.scale = g_scale;
+-    copy_buffer(g_vram, static_cast<std::uint64_t>(offset) * g_scale * g_scale, t.buffer, 0, size);
++    if (!trip_async_on()) {
++        copy_buffer(g_vram, static_cast<std::uint64_t>(offset) * g_scale * g_scale, t.buffer, 0, size);
++        return;
++    }
++    if (t.map.load(std::memory_order_acquire) != 0) trip_finish_map(t, nullptr, 0, nullptr);  // a copy nobody read: drop it
++    if (t.staging_capacity < size) {
++        if (t.staging) wgpuBufferRelease(t.staging);
++        t.staging = make_buffer(size, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
++        t.staging_capacity = size;
++    }
++    flush_all();
++    submit();
++    post::drain();
++    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
++    wgpuCommandEncoderCopyBufferToBuffer(enc, g_vram, static_cast<std::uint64_t>(offset) * g_scale * g_scale, t.buffer, 0, size);
++    wgpuCommandEncoderCopyBufferToBuffer(enc, t.buffer, 0, t.staging, 0, size);
++    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
++    t.index = wgpuQueueSubmitForIndex(g_queue, 1, &cmd);
++    wgpuCommandBufferRelease(cmd);
++    wgpuCommandEncoderRelease(enc);
++    t.staged = size;
++    t.map.store(1, std::memory_order_release);
++    WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
++    cb.mode = WGPUCallbackMode_AllowProcessEvents;
++    cb.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void *slot, void *) {
++        if (status != WGPUMapAsyncStatus_Success) std::fprintf(stderr, "[trip-async] map failed %d\n", static_cast<int>(status));
++        static_cast<std::atomic<int> *>(slot)->store(status == WGPUMapAsyncStatus_Success ? 2 : 3, std::memory_order_release);
++    };
++    cb.userdata1 = &t.map;
++    wgpuBufferMapAsync(t.staging, WGPUMapMode_Read, 0, size, cb);
+ }
+ 
+ bool trip_restore(std::uint32_t slot, std::uint32_t offset, std::uint32_t bytes) {
+@@ -5723,9 +5789,44 @@
+         std::memset(out, 0, bytes);
+         return;
+     }
+-    flush_all();
+-    submit();
+-    read_back(t.buffer, all.size() * 4, all.data());
++    bool done = false, report_async = false;
++    if (trip_async_on() && t.map.load(std::memory_order_acquire) != 0) {
++        const std::uint64_t staged = t.staged;
++        if (staged >= all.size() * 4) {
++            bool was_ready = false;
++            const auto started = std::chrono::steady_clock::now();
++            {
++                wt::Scope s(wt::kWait);
++                done = trip_finish_map(t, all.data(), all.size() * 4, &was_ready);
++            }
++            g_trip_async.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
++            ++g_trip_async.reads;
++            if (was_ready) ++g_trip_async.mapped_already;
++            if (g_trip_async.reads % 1000 == 0) report_async = true;
++        } else {
++            trip_finish_map(t, nullptr, 0, nullptr);
++        }
++        if (!done) ++g_trip_async.fallback;
++        if (done && trip_async_check()) {
++            std::vector<std::uint32_t> sync(all.size());
++            flush_all();
++            submit();
++            read_back(t.buffer, sync.size() * 4, sync.data());
++            ++g_trip_async.checked;
++            if (std::memcmp(sync.data(), all.data(), sync.size() * 4) != 0) ++g_trip_async.differ;
++        }
++        if (report_async)
++            std::fprintf(stderr, "[trip-async] frame %llu: %llu reads, %llu mapped already, %.1f ms waited, %llu fallbacks, %llu checked, %llu differ\n",
++                         static_cast<unsigned long long>(frame_count()), static_cast<unsigned long long>(g_trip_async.reads),
++                         static_cast<unsigned long long>(g_trip_async.mapped_already), g_trip_async.wait_ms,
++                         static_cast<unsigned long long>(g_trip_async.fallback), static_cast<unsigned long long>(g_trip_async.checked),
++                         static_cast<unsigned long long>(g_trip_async.differ));
++    }
++    if (!done) {
++        flush_all();
++        submit();
++        read_back(t.buffer, all.size() * 4, all.data());
++    }
+     for (std::size_t w = 0; w < bytes / 4; ++w) std::memcpy(out + w * 4, &all[w * samples], 4);  // sample 0, as kResolve gives a download
+ }
+ 

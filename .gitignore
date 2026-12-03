@@ -1,0 +1,47 @@
+# Datos del usuario y salidas generadas: NUNCA al repo
+# (con "/" inicial: solo en la raiz; "iso/" a secas tambien ignoraba tools/iso/)
+/iso/
+/extracted/
+/ghidra_project/
+/build/
+/logs/
+*.iso
+*.bin
+*.cue
+*.elf
+*.irx
+*.afs
+*.pss
+*.sfd
+*.adx
+*.ppm
+*.vag
+*.tm2
+*.ps2
+*.mcd
+*.p2s
+SLES_*
+SLUS_*
+SLPS_*
+SCUS_*
+SCES_*
+SLPM_*
+
+# Python
+__pycache__/
+*.pyc
+
+# Local
+.claude/settings.local.json
+.claude/checkpoint.auto.md
+.claude/checkpoint.auto.md.tmp
+.claude/context_guard.state
+.claude/context_guard.state.tmp
+.claude/agents/runner.md
+.claude/plans/
+.claude/worktrees/
+.DS_Store
+# Ajustes y partidas del launcher (rutas y datos del usuario)
+/launcher.ini
+*.ini.log
+/saves/

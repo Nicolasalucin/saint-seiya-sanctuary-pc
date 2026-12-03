@@ -1,0 +1,412 @@
+diff --git a/runtime/src/vif.cpp b/runtime/src/vif.cpp
+index b3632c6..2ef23d2 100644
+--- a/runtime/src/vif.cpp
++++ b/runtime/src/vif.cpp
+@@ -187,12 +187,38 @@ struct Tail {
+     std::uint32_t qwc = 0;
+ };
+ 
++// PS2_VIF_SPLIT (on by default, PS2_VIF_SPLIT=0 turns it off; only with the vector thread): the emulation thread is the only one that decodes the VIF1 stream. Where
++// the vector thread would act on a command it is sent the action instead (a kVif1Act message), at the same point of the stream: an
++// UNPACK, MPG or DIRECT with the unit state it needs, a program start with its TOP and ITOP, a PATH3 mask. The vector thread then
++// decodes nothing (no NOP, STCYCL, STMASK, STROW, ... and no bookkeeping of the stream). It gets no kVif1 words in this mode.
++bool split_enabled() {
++    static const bool on = [] { const char *e = std::getenv("PS2_VIF_SPLIT"); return !(e && e[0] == '0'); }();
++    return on;
++}
++bool split(int unit) { return unit == 1 && split_enabled() && shadow(1); }
++enum ActKind : std::uint32_t { kActCmd = 1, kActStart = 2, kActPath3 = 3 };
++constexpr std::uint32_t kActTpc = 0xFFFFFFFFu;  // a start at the program counter the vector unit holds when it gets there (MSCNT)
++struct ActState {
++    std::uint32_t cycle, mode, mask, tops, row[4], col[4];
++    std::uint32_t ticket_qwc, has_ticket;
++};
++struct ActStart {
++    std::uint32_t top, itop;
++};
++void act_start(std::uint32_t address, std::uint32_t top, std::uint32_t itop) {
++    const ActStart s{top, itop};
++    gs::queue::vu().post(gs::queue::kVif1Act, kActStart, address, &s, sizeof s);
++}
++
+ void flush_vu(int unit) {
+     if (unit != 1) return;
+     Unit &u = state(1);
+     if (!u.vu_pending) return;
+     u.vu_pending = false;
+-    if (shadow(1)) return;
++    if (shadow(1)) {
++        if (split_enabled()) act_start(u.vu_addr, u.top, u.itop);
++        return;
++    }
+     vu::set_tops(u.top, u.itop);
+     vu::run(1, u.vu_addr);
+ }
+@@ -205,14 +231,17 @@ void run_vu(int unit, std::uint32_t address, const Ctx &c) {
+         u.itop = u.itops;
+         u.dbf = !u.dbf;
+         u.tops = u.base + (u.dbf ? u.ofst : 0);
+-        if (!c.dry) count_up(g_vu_starts);
++        if (!c.dry || split(1)) count_up(g_vu_starts);
+         if (u.ofst != 0 && defer_enabled()) {
+-            if (!c.dry) count_up(g_vu_held);
++            if (!c.dry || split(1)) count_up(g_vu_held);
+             u.vu_pending = true;
+             u.vu_addr = address;
+             return;
+         }
+-        if (c.dry) return;
++        if (c.dry) {
++            if (split(1)) act_start(address, u.top, u.itop);
++            return;
++        }
+         vu::set_tops(u.top, u.itop);
+     } else {
+         u.itop = u.itops;  // VU0 reads it from here (vif::itop); VU1's TOP and ITOP are not VU0's to change
+@@ -322,6 +351,94 @@ void unpack_fast(std::uint8_t *mem, std::uint32_t mask, std::uint32_t addr, std:
+     }
+     if constexpr (Mode >= 2) _mm_storeu_si128(reinterpret_cast<__m128i *>(row_regs), row);
+ }
++
++// PS2_VIF_MASKED_FAST (on by default, PS2_VIF_MASKED_FAST=0 turns it off): an UNPACK with a write mask (STMASK) or a filling write (WL > CL) as vectors, the same rules as the
++// generic loop in unpack(): lane j of output n takes, by its two mask bits for row min(cycle, 3), the element (after STMOD), the row
++// register, the column register or what memory holds; a filling cycle reads no element and turns its mask-0 lanes into row lanes; STMOD
++// 2 and 3 change the row only in the lanes that took the element. PS2_VIF_CHECK=1 compares it with the generic loop (unpack() below).
++template <std::uint32_t Bits, std::uint32_t Components, bool Usn, std::uint32_t Mode>
++void unpack_masked(std::uint8_t *mem, std::uint32_t wrap_mask, std::uint32_t addr, std::uint32_t wl, std::uint32_t cl, const std::uint8_t *bytes,
++                   std::uint32_t num, std::uint32_t *row_regs, const std::uint32_t *col, std::uint32_t vifmask, bool masked) {
++    constexpr std::size_t stride = static_cast<std::size_t>(Components) * Bits / 8;
++    __m128i sel_data[2][4], sel_row[2][4], sel_col[2][4], col_v[4];
++    for (int f = 0; f < 2; ++f)
++        for (int r = 0; r < 4; ++r) {
++            alignas(16) std::uint32_t d[4], w[4], c[4];
++            for (int j = 0; j < 4; ++j) {
++                std::uint32_t m = masked ? (vifmask >> ((r * 4 + j) * 2)) & 3u : 0u;
++                if (f && m == 0) m = 1;
++                d[j] = m == 0 ? ~0u : 0u;
++                w[j] = m == 1 ? ~0u : 0u;
++                c[j] = m == 2 ? ~0u : 0u;
++            }
++            sel_data[f][r] = _mm_load_si128(reinterpret_cast<const __m128i *>(d));
++            sel_row[f][r] = _mm_load_si128(reinterpret_cast<const __m128i *>(w));
++            sel_col[f][r] = _mm_load_si128(reinterpret_cast<const __m128i *>(c));
++        }
++    for (int r = 0; r < 4; ++r) col_v[r] = _mm_set1_epi32(static_cast<int>(col[r]));
++    __m128i row = _mm_loadu_si128(reinterpret_cast<const __m128i *>(row_regs));
++    std::uint32_t cycle = 0;
++    std::size_t taken = 0;
++    for (std::uint32_t n = 0; n < num; ++n) {
++        const int f = (wl > cl && cycle >= cl) ? 1 : 0;
++        const std::uint32_t r = cycle < 3u ? cycle : 3u;
++        __m128i value = _mm_setzero_si128();
++        if (!f) value = unpack_element<Bits, Components, Usn>(bytes + taken++ * stride);
++        __m128i data = value;
++        if constexpr (Mode == 1 || Mode == 2) data = _mm_add_epi32(value, row);
++        if constexpr (Mode == 2 || Mode == 3) row = _mm_blendv_epi8(row, data, sel_data[f][r]);
++        __m128i *q = reinterpret_cast<__m128i *>(mem + static_cast<std::size_t>(addr & wrap_mask) * 16);
++        __m128i out = _mm_loadu_si128(q);
++        out = _mm_blendv_epi8(out, data, sel_data[f][r]);
++        out = _mm_blendv_epi8(out, row, sel_row[f][r]);
++        out = _mm_blendv_epi8(out, col_v[r], sel_col[f][r]);
++        _mm_storeu_si128(q, out);
++        ++addr;
++        ++cycle;
++        if (cl >= wl) {
++            if (cycle >= wl) {
++                addr += cl - wl;
++                cycle = 0;
++            }
++        } else if (cycle >= wl) {
++            cycle = 0;
++        }
++    }
++    if constexpr (Mode >= 2) _mm_storeu_si128(reinterpret_cast<__m128i *>(row_regs), row);
++}
++
++using MaskedUnpack = void (*)(std::uint8_t *, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, const std::uint8_t *, std::uint32_t,
++                              std::uint32_t *, const std::uint32_t *, std::uint32_t, bool);
++
++template <std::uint32_t Bits, std::uint32_t Mode>
++constexpr MaskedUnpack masked_pair(std::uint32_t components, bool usn) {
++    switch (components) {
++    case 1: return usn ? unpack_masked<Bits, 1, true, Mode> : unpack_masked<Bits, 1, false, Mode>;
++    case 2: return usn ? unpack_masked<Bits, 2, true, Mode> : unpack_masked<Bits, 2, false, Mode>;
++    case 3: return usn ? unpack_masked<Bits, 3, true, Mode> : unpack_masked<Bits, 3, false, Mode>;
++    default: return usn ? unpack_masked<Bits, 4, true, Mode> : unpack_masked<Bits, 4, false, Mode>;
++    }
++}
++
++// [STMOD][VL][VN][USN], like kFastMode; VL 3 reads 16-bit elements as the generic loop does (V4-5 itself never comes here).
++template <std::uint32_t Mode>
++constexpr MaskedUnpack kMaskedMode[4][4][2] = {
++    {{masked_pair<32, Mode>(1, false), masked_pair<32, Mode>(1, true)}, {masked_pair<32, Mode>(2, false), masked_pair<32, Mode>(2, true)}, {masked_pair<32, Mode>(3, false), masked_pair<32, Mode>(3, true)}, {masked_pair<32, Mode>(4, false), masked_pair<32, Mode>(4, true)}},
++    {{masked_pair<16, Mode>(1, false), masked_pair<16, Mode>(1, true)}, {masked_pair<16, Mode>(2, false), masked_pair<16, Mode>(2, true)}, {masked_pair<16, Mode>(3, false), masked_pair<16, Mode>(3, true)}, {masked_pair<16, Mode>(4, false), masked_pair<16, Mode>(4, true)}},
++    {{masked_pair<8, Mode>(1, false), masked_pair<8, Mode>(1, true)}, {masked_pair<8, Mode>(2, false), masked_pair<8, Mode>(2, true)}, {masked_pair<8, Mode>(3, false), masked_pair<8, Mode>(3, true)}, {masked_pair<8, Mode>(4, false), masked_pair<8, Mode>(4, true)}},
++    {{masked_pair<16, Mode>(1, false), masked_pair<16, Mode>(1, true)}, {masked_pair<16, Mode>(2, false), masked_pair<16, Mode>(2, true)}, {masked_pair<16, Mode>(3, false), masked_pair<16, Mode>(3, true)}, {masked_pair<16, Mode>(4, false), masked_pair<16, Mode>(4, true)}},
++};
++constexpr const MaskedUnpack (*kMaskedUnpack[4])[4][2] = {kMaskedMode<0>, kMaskedMode<1>, kMaskedMode<2>, kMaskedMode<3>};
++
++bool masked_fast_enabled() {
++    static const bool on = [] { const char *e = std::getenv("PS2_VIF_MASKED_FAST"); return !(e && e[0] == '0'); }();
++    return on;
++}
++bool masked_check_enabled() {
++    static const bool on = std::getenv("PS2_VIF_CHECK") != nullptr;
++    return on;
++}
++std::atomic<std::uint64_t> g_masked_checked{0}, g_masked_bad{0};
+ #else
+ template <std::uint32_t Bits, std::uint32_t Components, bool Usn, std::uint32_t Mode>
+ void unpack_fast(std::uint8_t *mem, std::uint32_t mask, std::uint32_t addr, std::uint32_t wl, std::uint32_t skip, const std::uint8_t *bytes, std::uint32_t num, std::uint32_t *row) {
+@@ -419,7 +536,6 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c
+         if (bits == 8) return usn ? raw : static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int8_t>(raw)));
+         return raw;
+     };
+-    std::uint32_t cycle = 0;
+     std::uint8_t *mem = dry ? g_dry_run : vu_data(unit);
+     const std::uint32_t wrap = vu_qwords(unit);
+     if (!masked && !(wl > cl) && !(vn == 3 && vl == 3)) {
+@@ -427,6 +543,9 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c
+         u.num = 0;
+         return;
+     }
++    const auto generic = [&](std::uint8_t *mem, std::uint32_t *row_regs, std::uint32_t addr) {
++    std::uint32_t cycle = 0;
++    bit_pos = 0;
+     for (std::uint32_t n = 0; n < num; ++n) {
+         const bool fill = wl > cl && cycle >= cl;
+         std::uint32_t value[4] = {0, 0, 0, 0};
+@@ -450,11 +569,11 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c
+             if (fill && m == 0) m = 1;
+             std::uint32_t out;
+             if (m == 3) continue;
+-            if (m == 1) out = u.row[j];
++            if (m == 1) out = row_regs[j];
+             else if (m == 2) out = u.col[mrow];
+-            else if (u.mode == 1) out = value[j] + u.row[j];
+-            else if (u.mode == 2) { out = value[j] + u.row[j]; u.row[j] = out; }
+-            else if (u.mode == 3) { out = value[j]; u.row[j] = out; }
++            else if (u.mode == 1) out = value[j] + row_regs[j];
++            else if (u.mode == 2) { out = value[j] + row_regs[j]; row_regs[j] = out; }
++            else if (u.mode == 3) { out = value[j]; row_regs[j] = out; }
+             else out = value[j];
+             std::memcpy(q + j * 4, &out, 4);
+         }
+@@ -469,6 +588,39 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c
+             cycle = 0;
+         }
+     }
++    };
++#if defined(__SSE4_1__)
++    if (masked_fast_enabled() && !(vn == 3 && vl == 3)) {
++        const MaskedUnpack fast = kMaskedUnpack[u.mode][vl][vn][usn ? 1 : 0];
++        const auto *bytes = reinterpret_cast<const std::uint8_t *>(data);
++        if (!masked_check_enabled()) {
++            fast(mem, wrap - 1, addr, wl, cl, bytes, num, u.row, u.col, u.mask, masked);
++            u.num = 0;
++            return;
++        }
++        // the check: the vector form on a copy of memory and row, the generic loop on the real ones, then both compared byte by byte
++        const std::size_t size = static_cast<std::size_t>(wrap) * 16;
++        std::vector<std::uint8_t> copy(mem, mem + size);
++        std::uint32_t row_copy[4];
++        std::memcpy(row_copy, u.row, sizeof row_copy);
++        fast(copy.data(), wrap - 1, addr, wl, cl, bytes, num, row_copy, u.col, u.mask, masked);
++        generic(mem, u.row, addr);
++        const bool same = std::memcmp(copy.data(), mem, size) == 0 && std::memcmp(row_copy, u.row, sizeof row_copy) == 0;
++        const std::uint64_t checked = g_masked_checked.fetch_add(1, std::memory_order_relaxed) + 1;
++        if (!same) {
++            const std::uint64_t bad = g_masked_bad.fetch_add(1, std::memory_order_relaxed) + 1;
++            if (bad <= 10)
++                std::fprintf(stderr, "[vif-check] MISMATCH %llu: cmd %08X mode %u mask %08X wl %u cl %u num %u masked %d\n",
++                             static_cast<unsigned long long>(bad), cmd, u.mode, u.mask, wl, cl, num, masked ? 1 : 0);
++        }
++        if (checked % 200000 == 0)
++            std::fprintf(stderr, "[vif-check] %llu unpacks compared, %llu different\n", static_cast<unsigned long long>(checked),
++                         static_cast<unsigned long long>(g_masked_bad.load(std::memory_order_relaxed)));
++        u.num = 0;
++        return;
++    }
++#endif
++    generic(mem, u.row, addr);
+     u.num = 0;
+ }
+ 
+@@ -486,6 +638,40 @@ std::uint32_t data_words(std::uint32_t cmd, const Unit &u) {
+     }
+ }
+ 
++// PS2_VIF_SPLIT: an UNPACK, MPG or DIRECT for the vector thread, with the unit state as it is before the command (what the vector
++// thread's own copy would hold there) and the command's data; a DIRECT's last quadwords given apart go as their ticket, or as bytes
++// behind the rest when there is no ticket.
++void act_cmd(std::uint32_t cmd, const std::uint32_t *data, std::size_t words, const Unit &u, const Tail *tail) {
++    thread_local std::vector<std::uint8_t> buf;
++    ActState st{};
++    st.cycle = u.cycle;
++    st.mode = u.mode;
++    st.mask = u.mask;
++    st.tops = u.tops;
++    std::memcpy(st.row, u.row, sizeof st.row);
++    std::memcpy(st.col, u.col, sizeof st.col);
++    std::size_t tail_bytes = 0;
++    if (tail && tail->ticket) {
++        st.has_ticket = 1;
++        st.ticket_qwc = tail->qwc;
++    } else if (tail) {
++        tail_bytes = static_cast<std::size_t>(tail->qwc) * 16;
++    }
++    const std::size_t ticket_bytes = st.has_ticket ? sizeof(gs::TripTicket) : 0;
++    buf.resize(sizeof st + ticket_bytes + words * 4 + tail_bytes);
++    std::uint8_t *p = buf.data();
++    std::memcpy(p, &st, sizeof st);
++    p += sizeof st;
++    if (ticket_bytes) {
++        std::memcpy(p, tail->ticket, ticket_bytes);
++        p += ticket_bytes;
++    }
++    if (words) std::memcpy(p, data, words * 4);
++    p += words * 4;
++    if (tail_bytes) std::memcpy(p, tail->bytes, tail_bytes);
++    gs::queue::vu().post(gs::queue::kVif1Act, kActCmd, cmd, buf.data(), static_cast<std::uint32_t>(buf.size()));
++}
++
+ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c, const Tail *tail = nullptr) {
+     Unit &u = c.u;
+     const std::uint32_t op = (cmd >> 24) & 0x7Fu, imm = cmd & 0xFFFFu, num = (cmd >> 16) & 0xFFu;
+@@ -498,6 +684,11 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &
+     }
+     u.code = cmd;
+     if (!c.vu_thread) ++g_commands[unit][op];
++    if (split(unit) && (op == 0x4A || op == 0x50 || op == 0x51 || (op & 0x60u) == 0x60u)) {
++        std::size_t words = data_words(cmd, u);
++        if (op == 0x50 || op == 0x51) words = static_cast<std::size_t>((imm ? imm : 0x10000u) - (tail ? tail->qwc : 0u)) * 4;
++        act_cmd(cmd, data, words, u, tail);
++    }
+     switch (op) {
+     case 0x00: break;
+     case 0x01:
+@@ -508,11 +699,14 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &
+     case 0x03: u.base = imm & 0x3FFu; break;
+     case 0x04: u.itops = imm & 0x3FFu; break;
+     case 0x05: u.mode = imm & 3u; break;
+-    case 0x06: gif::set_path3_masked((imm >> 15) & 1u); break;
++    case 0x06:
++        gif::set_path3_masked((imm >> 15) & 1u);
++        if (split(unit)) gs::queue::vu().post(gs::queue::kVif1Act, kActPath3, (imm >> 15) & 1u, nullptr, 0);
++        break;
+     case 0x07: u.mark = imm; u.stat |= kStatMrk; break;
+     case 0x10: case 0x11: case 0x13: break;
+     case 0x14: case 0x15: run_vu(unit, imm * 8u, c); break;
+-    case 0x17: run_vu(unit, c.dry ? 0u : vu::tpc(unit), c); break;
++    case 0x17: run_vu(unit, c.dry ? (split(unit) ? kActTpc : 0u) : vu::tpc(unit), c); break;
+     case 0x20: u.mask = data[0]; break;
+     case 0x30: std::memcpy(u.row, data, 16); break;
+     case 0x31: std::memcpy(u.col, data, 16); break;
+@@ -522,6 +716,9 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &
+         const std::uint32_t size = unit ? 16384u : 4096u;
+         const std::uint32_t count = num ? num : 256u;
+         bool changed = false;
++        // the usual case: the block does not wrap and the game sends the code it sent before; one compare instead of one per pair
++        const std::uint32_t start = (imm * 8u) & (size - 1);
++        if (start + count * 8u <= size && std::memcmp(code + start, data, static_cast<std::size_t>(count) * 8u) == 0) break;
+         for (std::uint32_t i = 0; i < count; ++i) {
+             std::uint8_t *at = code + ((imm * 8u + i * 8u) & (size - 1));
+             if (std::memcmp(at, data + i * 2, 8) == 0) continue;
+@@ -689,8 +886,36 @@ void transfer_words(int unit, const std::uint32_t *words, std::uint32_t count) {
+         take_ticket(words, count & ~kTicketWords);
+         return;
+     }
+-    if (shadow(unit)) gs::queue::vu().post(gs::queue::kVif1, count, 0, words, count * 4);
++    if (shadow(unit) && !split_enabled()) gs::queue::vu().post(gs::queue::kVif1, count, 0, words, count * 4);
+     Unit &u = state(unit);
++    // PS2_VIF_ZERO_COPY=1 (experiment): with a command left waiting for its data, take from the new words only what that command still
++    // needs, run it, and run the rest straight from `words` as if nothing had waited, instead of copying all of them behind it and
++    // moving what is left to the front. The commands run in the same order on the same words; only the copies go.
++    static const bool zero_copy = [] { const char *e = std::getenv("PS2_VIF_ZERO_COPY"); return e && e[0] == '1'; }();
++    if (zero_copy && !u.pending.empty() && !u.stalled) {
++        const std::size_t want = 1 + static_cast<std::size_t>(data_words(u.pending[0], u));
++        if (want > u.pending.size()) {
++            const std::size_t need = want - u.pending.size();
++            if (need < count) {
++                u.pending.insert(u.pending.end(), words, words + need);
++                g_hist[hist_index(unit)].received += need;
++                process(unit);
++                words += need;
++                count -= static_cast<std::uint32_t>(need);
++                if (!u.pending.empty() || u.stalled) {
++                    // the command did not finish (or stalled): the rest waits behind it, as before
++                    g_hist[hist_index(unit)].received += count;
++                    u.pending.insert(u.pending.end(), words, words + count);
++                    process(unit);
++                    return;
++                }
++                g_hist[hist_index(unit)].received += count;
++                const std::size_t pos = run(unit, words, count, g_hist[hist_index(unit)].received - count);
++                if (pos < count) u.pending.assign(words + pos, words + count);
++                return;
++            }
++        }
++    }
+     g_hist[hist_index(unit)].received += count;
+     if (u.pending.empty() && !u.stalled) {
+         const std::size_t pos = run(unit, words, count, g_hist[hist_index(unit)].received - count);
+@@ -709,8 +934,8 @@ void transfer(int unit, const std::uint8_t *data, std::uint32_t qwc) {
+ 
+ bool transfer_trip(int unit, const std::uint8_t *data, std::uint32_t qwc, const gs::TripTicket &ticket) {
+     if (unit != 1 || on_vu_thread() || !waits_for_direct(g_units[1], qwc)) return false;
+-    if (shadow(1)) gs::queue::vu().post(gs::queue::kVif1, kTicketWords | qwc, 0, &ticket, sizeof ticket);
+-    const Tail tail{data, nullptr, qwc};
++    if (shadow(1) && !split_enabled()) gs::queue::vu().post(gs::queue::kVif1, kTicketWords | qwc, 0, &ticket, sizeof ticket);
++    const Tail tail{data, split(1) ? &ticket : nullptr, qwc};
+     finish_direct(1, g_units[1], tail, Ctx{g_units[1], false, shadow(1)});
+     return true;
+ }
+@@ -807,6 +1032,48 @@ void write(int unit, std::uint32_t reg, std::uint32_t value) {
+ 
+ void flush(int unit) { flush_vu(unit); }
+ 
++void idle_split() {
++    if (split(1)) flush_vu(1);
++}
++
++void apply_action(std::uint32_t kind, std::uint32_t arg, const std::uint8_t *payload, std::uint32_t bytes) {
++    switch (kind) {
++    case kActStart: {
++        ActStart s;
++        std::memcpy(&s, payload, sizeof s);
++        vu::set_tops(s.top, s.itop);
++        vu::run(1, arg == kActTpc ? vu::tpc(1) : arg);
++        break;
++    }
++    case kActPath3: gif::set_path3_masked(arg != 0); break;
++    case kActCmd: {
++        ActState st;
++        std::memcpy(&st, payload, sizeof st);
++        const std::uint8_t *p = payload + sizeof st;
++        Unit u;
++        u.cycle = st.cycle;
++        u.mode = st.mode;
++        u.mask = st.mask;
++        u.tops = st.tops;
++        std::memcpy(u.row, st.row, sizeof u.row);
++        std::memcpy(u.col, st.col, sizeof u.col);
++        gs::TripTicket ticket;
++        Tail tail;
++        const Tail *tp = nullptr;
++        if (st.has_ticket) {
++            std::memcpy(&ticket, p, sizeof ticket);
++            p += sizeof ticket;
++            tail = Tail{nullptr, &ticket, st.ticket_qwc};
++            tp = &tail;
++        }
++        (void)bytes;
++        execute(1, arg, reinterpret_cast<const std::uint32_t *>(p), Ctx{u, true, false}, tp);
++        break;
++    }
++    default: break;
++    }
++}
++
+ }
+ 
+ namespace ps2::vif {

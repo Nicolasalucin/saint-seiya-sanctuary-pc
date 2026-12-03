@@ -1,0 +1,197 @@
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+index 636ae1c..48907e9 100644
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -15,6 +15,8 @@
+ #include <cassert>
+ #include <cmath>
+ #include <cstdint>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <vector>
+ 
+@@ -1205,8 +1207,29 @@ inline std::uint32_t efu_root(std::uint32_t x) {
+     return (fp::exponent(x) & 1u) ? efu_nearest(root) : fp::from_double(root);
+ }
+ 
+-inline std::uint32_t efu_squares(const Reg128 &v) {
+-    return fp::add(fp::add(fp::mul(v.w[0], v.w[0]), fp::mul(v.w[1], v.w[1])), fp::mul(v.w[2], v.w[2]));
++// The sum of squares, fp::add(fp::add(fp::mul(x, x), fp::mul(y, y)), fp::mul(z, z)), with doubles instead of the integer adds: a VU
++// number (exponent 255 an ordinary number, exponent 0 a zero) is exact as a double, the square of its 24-bit mantissa too, and cutting
++// a double to 24 bits (efu_cut, with the VU's range: above exponent 255 the largest magnitude, at or below 0 a zero) is what fp::mul
++// and fp::add do to the exact result when the operands have one sign, as squares do. A sum whose operands are more than 29 binary places
++// apart is rounded by the double add, but the cut gives the larger operand either way. Equal on every one of the 2^32 values of one lane
++// and on 800 million random and border triples (tests/test_efu_squares.cpp).
++inline double efu_wide(std::uint32_t x) {
++    const std::uint32_t e = fp::exponent(x);
++    if (!e) return 0.0;
++    return std::bit_cast<double>((static_cast<std::uint64_t>(e + 1023u - 127u) << 52) | (static_cast<std::uint64_t>(x & 0x7FFFFFu) << 29));
++}
++inline std::uint32_t efu_cut(double d) {
++    const std::uint64_t bits = std::bit_cast<std::uint64_t>(d);
++    if (!bits) return 0u;
++    const int e = static_cast<int>(bits >> 52) - 1023 + 127;
++    if (e > 255) return fp::kAbs;
++    if (e <= 0) return 0u;
++    return (static_cast<std::uint32_t>(e) << 23) | static_cast<std::uint32_t>((bits >> 29) & 0x7FFFFFu);
++}
++inline __attribute__((always_inline)) std::uint32_t efu_squares(const Reg128 &v) {
++    const double a = efu_wide(v.w[0]), b = efu_wide(v.w[1]), c = efu_wide(v.w[2]);
++    const std::uint32_t aa = efu_cut(a * a), bb = efu_cut(b * b), cc = efu_cut(c * c);
++    return efu_cut(efu_wide(efu_cut(efu_wide(aa) + efu_wide(bb))) + efu_wide(cc));
+ }
+ 
+ // The quotient of the arctangent argument is the numerator times the reciprocal of the denominator, the reciprocal
+@@ -1284,7 +1307,53 @@ inline std::uint32_t efu_exponential(std::uint32_t x) {
+     return efu_reciprocal(sum);
+ }
+ 
++// PS2_EFU_MEMO (on by default, PS2_EFU_MEMO=0 turns it off): every EFU result is a pure function of the instruction and the lanes it reads, so the results of the
++// costly ones (the roots, reciprocals, arctangent, sine and exponential; not ESADD or ESUM) are kept in a small table per thread
++// and a repeat of the same input takes the kept result. PS2_EFU_MEMO_STATS=1 prints the hits now and then.
++struct EfuMemoEntry {
++    std::uint32_t index = 0, a = 0, b = 0, c = 0, result = 0;
++};
++inline thread_local EfuMemoEntry t_efu_memo[4096];
++inline thread_local std::uint64_t t_efu_lookups = 0, t_efu_hits = 0;
++inline bool efu_memo_on() {
++    static const bool on = [] { const char *e = std::getenv("PS2_EFU_MEMO"); return !(e && e[0] == '0'); }();
++    return on;
++}
++inline void efu_compute(Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf);
+ inline void efu(Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
++    if (index == 0x70 || index == 0x76 || !efu_memo_on()) {
++        efu_compute(r, index, fs, fsf);
++        return;
++    }
++    const Reg128 &v = r.vf[fs];
++    // the lanes this instruction reads (the rest of the key is 0): x y z for the length forms, x and y or z for EATANxy/xz, one lane else
++    std::uint32_t a, b = 0, c = 0;
++    if (index <= 0x73) {
++        a = v.w[0];
++        b = v.w[1];
++        c = v.w[2];
++    } else if (index == 0x74 || index == 0x75) {
++        a = v.w[0];
++        b = v.w[index == 0x74 ? 1 : 2];
++    } else {
++        a = v.w[fsf];
++    }
++    const std::uint32_t h = ((a * 0x9E3779B1u) ^ (b * 0x85EBCA77u) ^ (c * 0xC2B2AE3Du) ^ (index * 0x27D4EB2Fu)) >> 20;
++    EfuMemoEntry &e = t_efu_memo[h];
++    ++t_efu_lookups;
++    if (e.index == index && e.a == a && e.b == b && e.c == c) {
++        ++t_efu_hits;
++        r.p = e.result;
++    } else {
++        efu_compute(r, index, fs, fsf);
++        e = EfuMemoEntry{index, a, b, c, r.p};
++    }
++    static const bool stats = std::getenv("PS2_EFU_MEMO_STATS") != nullptr;
++    if (stats && (t_efu_lookups & ((1u << 22) - 1)) == 0)
++        std::fprintf(stderr, "[efu-memo] %llu lookups, %llu hits (%.1f %%)\n", static_cast<unsigned long long>(t_efu_lookups),
++                     static_cast<unsigned long long>(t_efu_hits), 100.0 * static_cast<double>(t_efu_hits) / static_cast<double>(t_efu_lookups));
++}
++inline void efu_compute(Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
+     const Reg128 &v = r.vf[fs];
+     switch (index) {
+     case 0x70: r.p = efu_squares(v); break;
+@@ -1422,10 +1491,11 @@ inline __attribute__((noinline)) void vkick_last(VuDaz &daz, int unit, std::uint
+     daz.on = false;
+     vu::kick(unit, address);
+ }
+-inline __attribute__((noinline)) void vefu(unsigned csr, Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
+-    _mm_setcsr(csr);
++// No MXCSR switch around efu: the body's MXCSR differs from the caller's only in the denormals-are-zero bit, and no float instruction
++// of efu can meet a denormal (every float in it is built from VU numbers as a double, 2^-126 to 2^129, and its roots, quotients and
++// products stay between about 2^-255 and 2^130, far from the doubles' denormals below 2^-1022; the cuts to VU numbers are integer work).
++inline __attribute__((noinline)) void vefu(unsigned, Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
+     efu(r, index, fs, fsf);
+-    _mm_setcsr(csr | kMxcsrDaz);
+ }
+ #else
+ #define PS2_VU_BODY static inline __attribute__((always_inline))
+diff --git a/tests/test_efu_squares.cpp b/tests/test_efu_squares.cpp
+new file mode 100644
+index 0000000..e417c43
+--- /dev/null
++++ b/tests/test_efu_squares.cpp
+@@ -0,0 +1,77 @@
++// efu_squares_wide (vu_ops.hpp) against the definition it replaces, fp::add(fp::add(fp::mul(x, x), fp::mul(y, y)), fp::mul(z, z)):
++// every one of the 2^32 values in x with y = z = 0 (the multiply and the cut in full), then random and border triples. Exits 1 on the
++// first difference, printing it.
++// Build:  clang++ -std=c++20 -O2 -mavx2 -ffp-contract=off -Iruntime/include tests/test_efu_squares.cpp -o build/test_efu_squares.exe
++#include "ps2/fpu.hpp"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <random>
++
++namespace ref {
++std::uint32_t squares(std::uint32_t x, std::uint32_t y, std::uint32_t z) {
++    using namespace ps2::fp;
++    return add(add(mul(x, x), mul(y, y)), mul(z, z));
++}
++}  // namespace ref
++
++// the same three helpers as in vu_ops.hpp (kept identical; the test includes only fpu.hpp so that it builds alone)
++inline double efu_wide(std::uint32_t x) {
++    const std::uint32_t e = (x >> 23) & 0xFFu;
++    if (!e) return 0.0;
++    const std::uint64_t bits = (static_cast<std::uint64_t>(e + 1023u - 127u) << 52) | (static_cast<std::uint64_t>(x & 0x7FFFFFu) << 29);
++    double d;
++    std::memcpy(&d, &bits, 8);
++    return d;
++}
++inline std::uint32_t efu_cut(double d) {
++    std::uint64_t bits;
++    std::memcpy(&bits, &d, 8);
++    if (!bits) return 0u;
++    const int e = static_cast<int>(bits >> 52) - 1023 + 127;
++    if (e > 255) return 0x7FFFFFFFu;
++    if (e <= 0) return 0u;
++    return (static_cast<std::uint32_t>(e) << 23) | static_cast<std::uint32_t>((bits >> 29) & 0x7FFFFFu);
++}
++inline std::uint32_t squares_wide(std::uint32_t x, std::uint32_t y, std::uint32_t z) {
++    const double a = efu_wide(x), b = efu_wide(y), c = efu_wide(z);
++    const std::uint32_t aa = efu_cut(a * a), bb = efu_cut(b * b), cc = efu_cut(c * c);
++    return efu_cut(efu_wide(efu_cut(efu_wide(aa) + efu_wide(bb))) + efu_wide(cc));
++}
++
++static int fail(std::uint32_t x, std::uint32_t y, std::uint32_t z) {
++    std::printf("DIFFERENT: x %08X y %08X z %08X: reference %08X, wide %08X\n", x, y, z, ref::squares(x, y, z), squares_wide(x, y, z));
++    return 1;
++}
++
++int main() {
++    std::uint64_t n = 0;
++    for (std::uint64_t i = 0; i <= 0xFFFFFFFFull; ++i, ++n) {
++        const std::uint32_t x = static_cast<std::uint32_t>(i);
++        if (ref::squares(x, 0, 0) != squares_wide(x, 0, 0)) return fail(x, 0, 0);
++    }
++    std::printf("single lane: %llu values equal\n", static_cast<unsigned long long>(n));
++    std::mt19937_64 rng(12345);
++    // border exponents: zero and denormal, the smallest normals, the square root of the range ends, the top (255) and the middle
++    const std::uint32_t edges[] = {0, 1, 2, 3, 62, 63, 64, 65, 66, 100, 126, 127, 128, 129, 150, 190, 191, 192, 193, 250, 253, 254, 255};
++    const auto pick = [&](int kind) -> std::uint32_t {
++        const std::uint64_t r = rng();
++        if (kind == 0) return static_cast<std::uint32_t>(r);
++        const std::uint32_t e = edges[(r >> 32) % (sizeof edges / sizeof edges[0])];
++        const std::uint32_t m = (r & 3) == 0 ? 0x7FFFFFu : (r & 3) == 1 ? 0u : static_cast<std::uint32_t>(r >> 8) & 0x7FFFFFu;
++        return (static_cast<std::uint32_t>(r >> 31) & 0x80000000u) | (e << 23) | m;
++    };
++    std::uint64_t m = 0;
++    for (std::uint64_t i = 0; i < 400000000ull; ++i, ++m) {
++        const int k = static_cast<int>(i & 3);  // a quarter fully random, the rest from the border exponents
++        const std::uint32_t x = pick(k == 0 ? 0 : 1), y = pick(k == 1 ? 0 : 1), z = pick(k == 2 ? 0 : 1);
++        if (ref::squares(x, y, z) != squares_wide(x, y, z)) return fail(x, y, z);
++        // the same magnitudes close together (the adds that keep every bit) and far apart
++        const std::uint32_t y2 = (x & 0xFF800000u) | (y & 0x7FFFFFu), z2 = (x + (static_cast<std::uint32_t>(rng() % 60) << 23)) ;
++        if (ref::squares(x, y2, z2) != squares_wide(x, y2, z2)) return fail(x, y2, z2);
++    }
++    std::printf("triples: %llu x 2 equal\n", static_cast<unsigned long long>(m));
++    std::printf("OK\n");
++    return 0;
++}

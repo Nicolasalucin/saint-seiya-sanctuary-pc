@@ -1,0 +1,239 @@
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -120,7 +120,7 @@
+                  "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
+                  "              [--save-state frame:file] [--load-state file|newest] [--quick-dir dir] [--widescreen] [--patches file]\n"
+                  "              [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n"
+-                 "              [--mode normal|fast] [--fps native|50|60|120|180|240|unlimited] [--res-scale 1|2|3|4] [--audio-hd] [--fps-counter] [--sharp-upscale] [--dump-textures <folder>] [--load-textures <folder>] [--help]\n");
++                 "              [--mode normal|fast] [--fps native|50|60|120|180|240|unlimited] [--res-scale 1|2|3|4] [--audio-hd] [--fps-counter] [--sharp-upscale] [--smooth-fps] [--dump-textures <folder>] [--load-textures <folder>] [--help]\n");
+     return 2;
+ }
+ 
+@@ -133,13 +133,16 @@
+                  "                       el punto del sol (el destello de lente se ve siempre). Mas cuadros por segundo, imagen algo distinta.\n"
+                  "  --fps native|50|60|120|180|240|unlimited   limite de cuadros. native (por defecto): el reloj nativo de la PS2, 50 o 60 Hz.\n"
+                  "                       50, 60, 120, 180, 240: tope fijo a ese valor (un tope igual al nativo cuenta como native); el sonido\n"
+-                 "                       sale desfasado si no es el nativo. unlimited (o unlocked): sin limite (PS2_NO_LIMIT=1).\n"
++                 "                       sale desfasado si no es el nativo (salvo con --smooth-fps). unlimited (o unlocked): sin limite (PS2_NO_LIMIT=1).\n"
+                  "                       Solo cambia algo en una ventana. Un tope por encima de lo que da el equipo no sube nada.\n"
+                  "Combinaciones tipicas:\n"
+                  "  normal + native      el juego tal cual, a su velocidad original (por defecto).\n"
+                  "  normal + unlimited   equipo moderno que sobra velocidad: sin ventana se midieron mas de 100 cuadros por segundo sin perder exactitud; con ventana, 60 en la PC de pruebas.\n"
+                  "  fast   + native      pensado para PC modestas; no se probo en una PC modesta real.\n"
+                  "  fast   + unlimited   la maxima velocidad (pruebas de rendimiento).\n"
++                 "  --smooth-fps         (PS2_SMOOTH_FPS=1) con --fps 60|120|180|240|unlimited: el juego, el sonido y los controles siguen al reloj de la\n"
++                 "                       consola (1x), sin acelerarse. La ventana muestra los cuadros que hace el juego: NO sube los cuadros por segundo\n"
++                 "                       en pantalla. Solo en ventana. Apagado por defecto.\n"
+                  "Las variables de entorno siguen valiendo (PS2_FAST_GFX=1, PS2_NO_LIMIT=1, PS2_FPS_CAP=120); la opcion de la linea de comandos manda.\n");
+     return 0;
+ }
+@@ -673,6 +676,9 @@
+             ps2::os::set_env("PS2_AUDIO_HD", "1");
+         } else if (a == "--fps-counter") {
+             ps2::os::set_env("PS2_FPS_COUNTER", "1");
++        } else if (a == "--smooth-fps") {
++            // F-0100: with --fps above the console's rate the game keeps the console's clock (window.cpp smooth_rate)
++            ps2::os::set_env("PS2_SMOOTH_FPS", "1");
+         } else if (a == "--sharp-upscale") {
+             // the sharp look of the window's present pass (Catmull-Rom enlargement + contrast-adaptive sharpening + smooth edges) for this run, over keys.ini
+             ps2::os::set_env("PS2_SHARP_UPSCALE", "1");
+@@ -714,7 +720,7 @@
+     char fps[32] = "native";
+     if (on("PS2_NO_LIMIT")) std::snprintf(fps, sizeof fps, "unlimited");
+     else if (cap >= 1.0 && cap <= 1000.0) std::snprintf(fps, sizeof fps, "%g", cap);
+-    std::fprintf(stderr, "[play] Modo: %s | FPS: %s\n", fast ? "fast" : parts ? "custom (PS2_FAST_* sueltos, no exacto)" : "normal", fps);
++    std::fprintf(stderr, "[play] Modo: %s | FPS: %s%s\n", fast ? "fast" : parts ? "custom (PS2_FAST_* sueltos, no exacto)" : "normal", fps, on("PS2_SMOOTH_FPS") ? " | smooth-fps" : "");
+ }
+ 
+ // The first lines of every log (window or headless) say how the runner was started: the arguments, which show the extras (--widescreen,
+@@ -982,7 +988,7 @@
+         else if (a == "--rtc" && i + 1 < argc) ps2::g_options.rtc_epoch = std::strtoull(argv[++i], nullptr, 10);
+         else if (a == "--quick-dir" && i + 1 < argc) ps2::g_options.quick_dir = argv[++i];
+         else if ((a == "--mode" || a == "--fps" || a == "--res-scale") && i + 1 < argc) ++i;   // already applied by apply_play_options
+-        else if (a == "--audio-hd" || a == "--fps-counter" || a == "--sharp-upscale") {}   // already applied by apply_play_options
++        else if (a == "--audio-hd" || a == "--fps-counter" || a == "--sharp-upscale" || a == "--smooth-fps") {}   // already applied by apply_play_options
+         else if ((a == "--dump-textures" || a == "--load-textures") && i + 1 < argc) ++i;   // idem
+         else return usage();
+     }
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -1400,11 +1400,14 @@
+ void write_audio_dumps();
+ void note_audio();
+ 
++double smooth_rate();  // below, with --smooth-fps
++
+ // PS2_NO_LIMIT=1 (docs/speed.md): a window run goes as fast as it can, with no wait for the sound device and no wait for the clock, to
+ // measure what the processor threads and the graphics chip can do. The sound plays out of step (it is dropped when it runs too far
+ // behind). Off unless set; "0" counts as off.
+ bool no_limit() {
+     static const bool on = [] {
++        if (smooth_rate() > 0.0) return false;  // --smooth-fps: the game keeps the console's clock
+         const std::string value = ps2::os::env("PS2_NO_LIMIT");
+         const bool set = !value.empty() && value != "0";
+         if (set) std::fprintf(stderr, "[pace] PS2_NO_LIMIT is set: the game runs with no speed limit; the sound plays out of step\n");
+@@ -1433,6 +1436,26 @@
+     return cap;
+ }
+ 
++// PS2_SMOOTH_FPS=1 (--smooth-fps, F-0100): with --fps above the console's rate (60 on a 50 Hz game, 120, 180, 240, unlimited) the game keeps the console's own
++// clock (the logic, the fight clock, the combos and the sound at exactly 1x) and the window shows the pictures as the game makes them. It adds no pictures.
++// Returns the rate asked for, 0 when off.
++double smooth_rate() {
++    static const double rate = [] {
++        const std::string value = ps2::os::env("PS2_SMOOTH_FPS");
++        if (value.empty() || value == "0") return 0.0;
++        const std::string unlimited = ps2::os::env("PS2_NO_LIMIT");
++        const double asked = (!unlimited.empty() && unlimited != "0") ? 1000.0 : std::atof(ps2::os::env("PS2_FPS_CAP").c_str());
++        const double native = ps2::g_options.pal ? 50.0 : 60.0;
++        if (asked <= native) {
++            std::fprintf(stderr, "[smooth] --smooth-fps needs --fps 60, 120, 180, 240 or unlimited (above the console's %g): off\n", native);
++            return 0.0;
++        }
++        std::fprintf(stderr, "[smooth] the game keeps its own clock (%g Hz) instead of --fps\n", native);
++        return asked;
++    }();
++    return rate;
++}
++
+ // PS2_PACE=audio: the sound device paces the game (the game waits while more than ~80 ms of sound is waiting), as before. A device
+ // that takes its sound in large blocks (wireless headsets over WASAPI) then makes the frames uneven: seven of 20 ms, one of 30 ms, one
+ // of 3 ms, about six times a second (measured with Urban Reign and a Corsair HS80), which shows as judder in every camera pan even
+@@ -1460,8 +1483,9 @@
+ }
+ 
+ void pace() {
++    const bool smooth = smooth_rate() > 0.0;  // --smooth-fps: the game keeps the console's clock, not --fps
+     if (no_limit()) return;
+-    if (const double cap = fps_cap(); cap > 0.0 && cap != (ps2::g_options.pal ? 50.0 : 60.0)) {
++    if (const double cap = smooth ? 0.0 : fps_cap(); cap > 0.0 && cap != (ps2::g_options.pal ? 50.0 : 60.0)) {
+         const std::uint64_t cap_period = static_cast<std::uint64_t>(static_cast<double>(SDL_GetPerformanceFrequency()) / cap);
+         const std::uint64_t cap_now = SDL_GetPerformanceCounter();
+         // more than two frames behind (a load, a game that cannot reach the cap): start counting again from now rather than rushing to catch up
+@@ -1579,13 +1603,23 @@
+     const double queued = queued_ms();
+     char stretched[40] = "";  // "audio 62 ms" is the game's sound waiting; when it is played slower, by how much
+     if (g_pipe && g_pipe->tempo() < 0.995) std::snprintf(stretched, sizeof stretched, ", stretched x%.1f", 1.0 / g_pipe->tempo());
+-    std::snprintf(title, sizeof title, "ps2-native-recomp  %.1f fps  CPU %.0f%%  GPU %.0f%%  RAM %.0f MB  audio %.0f ms%s", static_cast<double>(frames) / seconds,
++    // --smooth-fps: the screen's rate is the game's pictures that changed; the game's own rate is `frames`
++    const bool smooth = smooth_rate() > 0.0 && g_gpu_present;
++    static std::uint64_t pictures_seen = 0;
++    const std::uint64_t pictures = ps2::pictures_shown();
++    const double shown_fps = static_cast<double>(smooth ? pictures - pictures_seen : frames) / seconds;
++    pictures_seen = pictures;
++    static const bool smooth_log = smooth && !ps2::os::env("PS2_SMOOTH_LOG").empty() && ps2::os::env("PS2_SMOOTH_LOG") != "0";  // PS2_SMOOTH_LOG=1: one line a second
++    if (smooth_log)
++        std::fprintf(stderr, "[smooth] frame %llu: screen %.2f game %.2f pictures/s\n", static_cast<unsigned long long>(ps2::frames_run()), shown_fps, static_cast<double>(frames) / seconds);
++    std::snprintf(title, sizeof title, "ps2-native-recomp  %.1f fps  CPU %.0f%%  GPU %.0f%%  RAM %.0f MB  audio %.0f ms%s", shown_fps,
+                   (cpu - cpu_start) / seconds * 100.0, (gpu - gpu_start) / (seconds * 10.0), resident_mb(), queued, stretched);
+     g_speed_title = title;
+     refresh_title();
+     if (g_fps_counter) {
+         char fps[24];
+-        std::snprintf(fps, sizeof fps, "%.1f FPS", static_cast<double>(frames) / seconds);
++        if (smooth) std::snprintf(fps, sizeof fps, "%.1f FPS (%.0f)", shown_fps, static_cast<double>(frames) / seconds);  // --smooth-fps: the screen's, and the game's own in brackets
++        else std::snprintf(fps, sizeof fps, "%.1f FPS", static_cast<double>(frames) / seconds);
+         g_fps_text = fps;
+         if (!g_menu.is_open()) menu_paint(false);
+     }
+@@ -2177,6 +2211,7 @@
+         if (idle) waits().idle.store(waits().idle.load() + WaitLog::ms(t1));
+     }
+     emulation.join();
++    if (smooth_rate() > 0.0) std::fprintf(stderr, "[smooth] whole run: %llu pictures of the game that changed\n", static_cast<unsigned long long>(ps2::pictures_shown()));
+     ps2::flush_memory_card();
+     finish_audio();
+ #ifdef __APPLE__
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -107,6 +107,7 @@
+ std::uint32_t g_field = 0, g_last_width = 0, g_last_height = 0;
+ std::uint32_t g_picture_epoch = 0;  // counts what changes the picture without the game drawing: the quick menu's panel, a loaded state, a new swap chain
+ bool g_have_previous = false;
++std::atomic<std::uint64_t> g_pictures_shown{0};  // pictures present() went on to show (not the unchanged ones it skipped); --smooth-fps counts them
+ std::uint32_t g_scale = 1, g_copy_words = 1u << 20, g_field_words = 1u << 19;
+ std::uint32_t g_sharp_2d = 1;
+ bool g_scale_edges = true;  // PS2_SCALE_EDGES=0: upscaled 2D pieces drawn as triangles may read past their texels (EDGE_CLAMP in gs.wgsl)
+@@ -6244,7 +6245,9 @@
+     if (g_dx12_compiler) {
+         const std::string no_limit = os::env("PS2_NO_LIMIT");
+         const double fps_cap = std::strtod(os::env("PS2_FPS_CAP").c_str(), nullptr);   // PS2_FPS_CAP above 60 (--fps 120, 180, 240): Mailbox would wait for the refresh too
+-        if ((!no_limit.empty() && no_limit != "0") || fps_cap > 60.0)
++        const std::string smooth = os::env("PS2_SMOOTH_FPS");
++        const bool clean = !smooth.empty() && smooth != "0";  // --smooth-fps: the game keeps its clock, shown as natively
++        if (!clean && ((!no_limit.empty() && no_limit != "0") || fps_cap > 60.0))
+             for (std::size_t i = 0; i < caps.presentModeCount; ++i)
+                 if (caps.presentModes[i] == WGPUPresentMode_Immediate) g_present_mode = WGPUPresentMode_Immediate;
+     }
+@@ -6595,6 +6598,8 @@
+     std::memcpy(key, words, sizeof words);
+ }
+ 
++std::uint64_t pictures_shown() { return g_pictures_shown.load(std::memory_order_relaxed); }
++
+ bool present(const DisplaySource &src) {
+     if (!g_surface) return false;
+     g_last_src = src;
+@@ -6650,6 +6655,7 @@
+     const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
+     const std::uint32_t blit[8] = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
+     post::drain();  // the last picture is presented before this one's acquire
++    g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+     std::memcpy(post::g_blit, blit, sizeof blit);  // written by the next submit (its job with the submit thread), before the frame's other writes
+     post::g_blit_pending = true;
+     ++g_field;
+--- a/runtime/src/gs/gpu/gpu.hpp
++++ b/runtime/src/gs/gpu/gpu.hpp
+@@ -59,6 +59,7 @@
+ void resize_surface(std::uint32_t width, std::uint32_t height);
+ bool has_surface();
+ bool present(const DisplaySource &src);
++std::uint64_t pictures_shown();  // the game's pictures shown so far (not the unchanged ones)
+ std::uint32_t scale();
+ void set_scale(std::uint32_t s);
+ double busy_ms();
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -2344,6 +2344,12 @@
+ DisplayRegs display_regs() { return DisplayRegs{g_pmode, g_smode2, {g_dispfb[0], g_dispfb[1]}, {g_display[0], g_display[1]}}; }
+ 
+ bool present() { return present(display_regs()); }
++
++#ifdef PS2_GPU
++std::uint64_t pictures_shown() { return gpu::pictures_shown(); }
++#else
++std::uint64_t pictures_shown() { return 0; }
++#endif
+ 
+ bool present(const DisplayRegs &r) {
+ #ifdef PS2_GPU
+--- a/runtime/src/gs/gs.hpp
++++ b/runtime/src/gs/gs.hpp
+@@ -127,6 +127,7 @@
+ void resize_window(std::uint32_t width, std::uint32_t height);
+ bool present();
+ bool present(const DisplayRegs &regs);
++std::uint64_t pictures_shown();
+ void start_thread();
+ void flush_and_wait();
+ void post_present();
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -1093,6 +1093,7 @@
+     }
+ }
+ void post_present() { gs::post_present(); }
++std::uint64_t pictures_shown() { return gs::pictures_shown(); }
+ std::uint32_t picture_frame() { return gs::present_frame(); }
+ 
+ Rendered render_pending(bool surface, const std::function<void(const std::uint32_t *, std::uint32_t, std::uint32_t)> &copy,
+--- a/runtime/include/ps2/system.hpp
++++ b/runtime/include/ps2/system.hpp
+@@ -156,6 +156,7 @@
+ double vu_thread_idle_ms();
+ std::uint64_t vu1_interpreted_calls();
+ void post_present();
++std::uint64_t pictures_shown();
+ std::uint32_t picture_frame();  // the emulation frame of the picture render_pending is presenting now
+ enum class Rendered { idle, presented, busy };
+ Rendered render_pending(bool surface, const std::function<void(const std::uint32_t *rgba, std::uint32_t width, std::uint32_t height)> &copy,

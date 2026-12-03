@@ -1,0 +1,271 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e9f8266..5fa1232 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -73,6 +73,7 @@ else()
+         runtime/src/memory.cpp
+         runtime/src/os.cpp
+         runtime/src/dispatch.cpp
++        runtime/src/probe_hooks.cpp
+         runtime/src/interp.cpp
+         recomp/r5900.cpp
+         runtime/src/system.cpp
+diff --git a/runtime/src/dispatch.cpp b/runtime/src/dispatch.cpp
+index ed00aeb..2bf2d5e 100644
+--- a/runtime/src/dispatch.cpp
++++ b/runtime/src/dispatch.cpp
+@@ -540,7 +540,10 @@ void stop(Cpu &c, std::uint32_t pc, const char *what) {
+     c.pc = pc | kUnwind;
+ }
+ 
++bool probe_hook(Cpu &c, std::uint32_t pc);   // probe_hooks.cpp
++
+ void probe(Cpu &c, std::uint32_t pc) {
++    if (probe_hook(c, pc)) return;
+     std::fprintf(stderr, "[probe] 0x%08X a0 %08X a1 %08X a2 %08X a3 %08X ra %08X v0 %08X\n", pc, c.r[4].w[0], c.r[5].w[0], c.r[6].w[0],
+                  c.r[7].w[0], c.r[31].w[0], c.r[2].w[0]);
+ }
+diff --git a/runtime/src/gs/gs.cpp b/runtime/src/gs/gs.cpp
+index b65f2ff..0b742c0 100644
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -21,7 +21,9 @@
+ #include <stdexcept>
+ #include <string>
+ #include <functional>
++#include <memory>
+ #include <mutex>
++#include <utility>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -1731,7 +1733,105 @@ const std::vector<std::uint8_t> &trip_bytes(const TripTicket &ticket) {
+ #endif
+ }
+ 
++// Deferred downloads (Saint Seiya port, F-0045; armed by the probe hooks of probe_hooks.cpp with PS2_DEFER_8X8=1). The download
++// defer_next_download() names is posted to the drawing thread like any other kDownload, in its place in the order of drawing, but into
++// a buffer of its own, and the emulation thread does not wait for it. finish_download() waits for it and copies it into the game's
++// memory. It must run before anything reads those bytes: the hooks call it where the game reads them, and read_image() and state()
++// call it before another download into the same bytes and before a state is saved or loaded. Emulation thread only.
++namespace defer {
++struct Pending {
++    std::uint8_t *dst = nullptr;
++    std::size_t bytes = 0;
++    std::uint32_t ticket = 0;   // served when g_downloads reaches it (kDownload messages are served in order)
++    std::unique_ptr<std::uint8_t[]> data;
++    std::vector<std::uint8_t> before;   // PS2_DEFER_8X8_CHECK=1: the game's bytes when it was posted
++};
++std::vector<Pending> g_pending;
++std::uint8_t *g_armed = nullptr;
++std::uint32_t g_posted = 0;   // kDownload messages posted, all of them (read_image)
++// Waits until the drawing thread has served kDownload number `ticket` (they are served in order; g_downloads counts them).
++void wait_turn(std::uint32_t ticket) {
++    for (std::uint32_t v; static_cast<std::int32_t>((v = g_downloads.load()) - ticket) < 0;) queue::wait(g_downloads, v, queue::Wait::Download);
++}
++std::uint64_t g_deferred = 0, g_finished = 0, g_waited = 0, g_written = 0, g_forced = 0, g_missed = 0;
++double g_wait_ms = 0;
++
++bool check() {
++    static const bool on = [] { const char *e = std::getenv("PS2_DEFER_8X8_CHECK"); return e && e[0] == '1'; }();
++    return on;
++}
++
++void report() {
++    std::fprintf(stderr, "[defer-8x8] deferred %llu, finished %llu (waited in %llu, %.1f ms), written meanwhile %llu%s, forced %llu, "
++                 "armed but another download %llu, pending %zu (frame %llu)\n",
++                 static_cast<unsigned long long>(g_deferred), static_cast<unsigned long long>(g_finished),
++                 static_cast<unsigned long long>(g_waited), g_wait_ms, static_cast<unsigned long long>(g_written),
++                 check() ? "" : " (not checked)", static_cast<unsigned long long>(g_forced), static_cast<unsigned long long>(g_missed),
++                 g_pending.size(), static_cast<unsigned long long>(frames_run()));
++}
++
++void finish(Pending &p) {
++    if (static_cast<std::int32_t>(g_downloads.load() - p.ticket) < 0) {
++        ++g_waited;
++        const auto start = std::chrono::steady_clock::now();
++        for (std::uint32_t v; static_cast<std::int32_t>((v = g_downloads.load()) - p.ticket) < 0;)
++            queue::wait(g_downloads, v, queue::Wait::Download);
++        g_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++    }
++    if (!p.before.empty() && std::memcmp(p.before.data(), p.dst, p.bytes) != 0) ++g_written;
++    std::memcpy(p.dst, p.data.get(), p.bytes);
++    if (++g_finished % 500 == 0) report();
++}
++
++// Finishes the pending downloads whose bytes overlap [dst, dst + bytes), oldest first
++void finish_overlap(const std::uint8_t *dst, std::size_t bytes) {
++    for (std::size_t k = 0; k < g_pending.size();) {
++        Pending &p = g_pending[k];
++        if (p.dst < dst + bytes && dst < p.dst + p.bytes) {
++            finish(p);
++            g_pending.erase(g_pending.begin() + static_cast<std::ptrdiff_t>(k));
++        } else {
++            ++k;
++        }
++    }
++}
++
++void finish_all() {
++    for (Pending &p : g_pending) finish(p);
++    g_pending.clear();
++}
++
++void post(std::uint8_t *dst, std::uint32_t qwords) {
++    Pending p;
++    p.dst = dst;
++    p.bytes = static_cast<std::size_t>(qwords) * 16;
++    p.data = std::make_unique<std::uint8_t[]>(p.bytes);
++    if (check()) p.before.assign(dst, dst + p.bytes);
++    const std::uintptr_t target = reinterpret_cast<std::uintptr_t>(p.data.get());
++    queue::post(queue::kDownload, qwords, 0, &target, sizeof target);
++    p.ticket = ++g_posted;
++    g_pending.push_back(std::move(p));
++    ++g_deferred;
++    if (g_pending.size() > 64) {   // a game that never reads them: keep the memory bounded (oldest first)
++        ++g_forced;
++        finish(g_pending.front());
++        g_pending.erase(g_pending.begin());
++    }
++}
++}  // namespace defer
++
++void defer_next_download(std::uint32_t address) {
++    if (queue::active()) defer::g_armed = fast<std::uint8_t>(address);
++}
++
++void finish_download(std::uint32_t address) {
++    if (defer::g_pending.empty()) return;
++    if (const std::uint8_t *p = fast<std::uint8_t>(address)) defer::finish_overlap(p, 1);
++}
++
+ void read_image(std::uint8_t *data, std::uint32_t qwords) {
++    std::uint8_t *const armed = std::exchange(defer::g_armed, nullptr);
++    if (!defer::g_pending.empty()) defer::finish_overlap(data, static_cast<std::size_t>(qwords) * 16);
+     DownloadKey key = g_shadow;
+     key.qwords = qwords;
+     g_shadow.offset += qwords * 16;  // with one thread too: download_left follows it
+@@ -1741,6 +1841,12 @@ void read_image(std::uint8_t *data, std::uint32_t qwords) {
+         return;
+     }
+     const std::size_t bytes = static_cast<std::size_t>(qwords) * 16;
++    if (armed && armed == data) {
++        trip::touch(data, bytes);
++        defer::post(data, qwords);
++        return;
++    }
++    if (armed) ++defer::g_missed;
+     const std::uint32_t kind = static_cast<std::uint32_t>(key.buf >> 24) & 0x3Fu;
+     const bool trip_kind = kind == PSMZ32 || kind == PSMZ16 || kind == PSMZ16S || (trip::color_on() && (kind == PSMCT32 || kind == PSMCT16 || kind == PSMCT16S));
+     if (trip_kind && trip::arm(key, data, qwords)) return;
+@@ -1775,10 +1881,9 @@ void read_image(std::uint8_t *data, std::uint32_t qwords) {
+     }
+     if (!checked.empty()) {
+         static std::uint64_t hits = 0, differ = 0, differ_bytes = 0;
+-        const std::uint32_t seen_c = g_downloads.load();
+         const std::uintptr_t target_c = reinterpret_cast<std::uintptr_t>(data);
+         queue::post(queue::kDownload, qwords, 0, &target_c, sizeof target_c);
+-        while (g_downloads.load() == seen_c) queue::wait(g_downloads, seen_c, queue::Wait::Download);
++        defer::wait_turn(++defer::g_posted);  // by turn: a deferred download still pending is served first and also counts
+         std::size_t nb = 0;
+         for (std::size_t i = 0; i < bytes; ++i) nb += checked[i] != data[i];
+         ++hits;
+@@ -1798,10 +1903,9 @@ void read_image(std::uint8_t *data, std::uint32_t qwords) {
+         std::memcpy(data, checked.data(), bytes);
+         return;
+     }
+-    const std::uint32_t seen = g_downloads.load();
+     const std::uintptr_t target = reinterpret_cast<std::uintptr_t>(data);
+     queue::post(queue::kDownload, qwords, 0, &target, sizeof target);
+-    while (g_downloads.load() == seen) queue::wait(g_downloads, seen, queue::Wait::Download);
++    defer::wait_turn(++defer::g_posted);  // by turn: a deferred download still pending is served first and also counts
+     remember(key, data, bytes);
+ }
+ 
+@@ -2434,6 +2538,7 @@ void serve_state(const void *payload) {
+ }
+ 
+ void state(ps2::state::Stream &s) {
++    defer::finish_all();
+     s.tag("gs");
+     if (!queue::active()) {
+         render_state(s);
+diff --git a/runtime/src/gs/gs.hpp b/runtime/src/gs/gs.hpp
+index 27925de..e754c73 100644
+--- a/runtime/src/gs/gs.hpp
++++ b/runtime/src/gs/gs.hpp
+@@ -67,6 +67,10 @@ void write_packed(std::uint32_t reg, const Reg128 &q);
+ void write_packed_run(const std::uint8_t *data, std::uint32_t count, std::uint64_t regs, std::uint32_t nreg, std::uint32_t reg);
+ void write_image(const std::uint8_t *data, std::uint32_t qwords);
+ void read_image(std::uint8_t *data, std::uint32_t qwords);
++// Deferred downloads (gs.cpp, namespace defer; Saint Seiya port, F-0045): the next read_image() into the game's memory at address is
++// posted without waiting; finish_download() waits for the one that holds address and copies it in. Emulation thread only.
++void defer_next_download(std::uint32_t address);
++void finish_download(std::uint32_t address);
+ void render_read_image(std::uint8_t *data, std::uint32_t qwords);
+ // The depth round trip (gs.cpp). A depth download the emulation thread does not wait for leaves its bytes
+ // out of main memory, under a page guard, until something touches them; an upload of exactly those bytes reaches the GIF as a
+diff --git a/runtime/src/probe_hooks.cpp b/runtime/src/probe_hooks.cpp
+new file mode 100644
+index 0000000..9f22c07
+--- /dev/null
++++ b/runtime/src/probe_hooks.cpp
+@@ -0,0 +1,36 @@
++// Probe hooks (Saint Seiya port, F-0045). eerecomp --probes <file> puts a probe() call before the instruction at each listed address
++// (dispatch.cpp); probe() first asks probe_hook(), which acts at the addresses it knows and keeps probe() from printing there.
++//
++// Saint Seiya: The Sanctuary (SLES-53201) reads one 8x8 rectangle of the depth buffer for its lens flare and glow, and uses one pixel
++// of it only in the next call (docs/re/FINDINGS.md, F-0045). With PS2_DEFER_8X8=1 that download is not waited for:
++//   0x003136F0 (the store-image method; a0 = the transfer, its destination at a0 + 0x80): the next download into it is deferred.
++//   0x00159AD0 (the reader; a0 = the object, half (a0[0x38] ^ 1) * 0x1C, its buffer at half + 0): that buffer is finished first.
++//   0x00159D60 (frees a half's buffer; a0 = the half): finished first, so that it never lands in freed memory.
++// The game's own code still runs in full at all three (registers, FINISH, IMR, DMA): only when the 256 bytes land changes.
++
++#include "gs/gs.hpp"
++#include "ps2/generated.hpp"
++#include "ps2/memory.hpp"
++
++#include <cstdlib>
++
++namespace ps2 {
++
++bool probe_hook(Cpu &c, std::uint32_t pc) {
++    static const bool on = [] { const char *e = std::getenv("PS2_DEFER_8X8"); return e && e[0] == '1'; }();
++    const std::uint32_t a0 = c.r[4].w[0];
++    switch (pc) {
++    case 0x003136F0u:
++        if (on) gs::defer_next_download(ld32(a0 + 0x80u));
++        return true;
++    case 0x00159AD0u:
++        if (on) gs::finish_download(ld32(a0 + (static_cast<std::uint32_t>(ld8(a0 + 0x38u)) ^ 1u) * 0x1Cu));
++        return true;
++    case 0x00159D60u:
++        if (on) gs::finish_download(ld32(a0));
++        return true;
++    default: return false;
++    }
++}
++
++}
+diff --git a/scripts/port.sh b/scripts/port.sh
+index a5cce95..f6be3f7 100644
+--- a/scripts/port.sh
++++ b/scripts/port.sh
+@@ -184,6 +184,8 @@ fi
+ echo "${elf#$ROOT/}"
+ toggles=()
+ [ ! -f "$game/toggles.txt" ] || toggles=(--toggles "$game/toggles.txt")  # instructions a patch switches at run time (pnach.py)
++probes=()
++[ ! -f "$game/probes.txt" ] || probes=(--probes "$game/probes.txt")  # addresses that call probe() (dispatch.cpp, probe_hooks.cpp)
+ modules=()
+ if grep -q SNR2 "$elf" || grep -qa xff2 "$elf"; then
+   "${py[@]}" -I "$here/disc.py" modules "$iso" "$game/modules"
+@@ -198,7 +200,7 @@ if windows=$("${py[@]}" -I "$here/windows.py" list "$elf") && [ -n "$windows" ];
+   "${py[@]}" -I "$here/windows.py" trim "$game/overlays" "$game/entries.txt" || true
+ fi
+ 
+-translate() { "$tools/eerecomp" "$elf" --entries "$game/entries.txt" "${modules[@]}" "${overlays[@]}" "${toggles[@]}" --out "$generated" | tail -1; }
++translate() { "$tools/eerecomp" "$elf" --entries "$game/entries.txt" "${modules[@]}" "${overlays[@]}" "${toggles[@]}" "${probes[@]}" --out "$generated" | tail -1; }
+ 
+ echo "== [3/6] machine code to C++"
+ touch "$game/entries.txt"

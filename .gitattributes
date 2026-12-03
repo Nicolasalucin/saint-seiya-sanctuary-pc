@@ -1,0 +1,5 @@
+# Saltos de linea LF en todo el repo (el manifiesto en formato sha256sum y los scripts de shell lo necesitan).
+* text=auto eol=lf
+*.ps1 text eol=lf
+*.sh text eol=lf
+*.sha256 text eol=lf

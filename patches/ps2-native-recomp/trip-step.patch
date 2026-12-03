@@ -1,0 +1,238 @@
+--- a/runtime/src/gs/queue.hpp
++++ b/runtime/src/gs/queue.hpp
+@@ -98,10 +98,11 @@
+ };
+ 
+ // Page guards (queue.cpp): guard() makes whole pages of guard_page() bytes inaccessible (on) or readable and
+-// writable again (off); a touch of a guarded page calls the handler with the address, which returns true when it has made the access
+-// possible. False where the system has no guards (then nothing was changed).
++// writable again (off); a touch of a guarded page calls the handler with the address, which returns 1 when it has made the access
++// possible, 2 when it opened the page for one instruction only (PS2_TRIP_STEP, F-0044: the step handler is then called with the
++// page after that instruction), 0 when the fault is not its own. False where the system has no guards (then nothing was changed).
+ bool guard(void *at, std::size_t bytes, bool on);
+-void on_guard_fault(bool (*handler)(std::uintptr_t address));
++void on_guard_fault(int (*handler)(std::uintptr_t address), void (*stepped)(std::uintptr_t page) = nullptr);
+ // The host instruction (offset from the executable's base) and kind (0 read, 1 write) of the guard fault this thread is in (PS2_TRIP_WHO diagnostics, F-0044).
+ std::uintptr_t guard_fault_pc();
+ unsigned guard_fault_kind();
+--- a/runtime/src/gs/queue.cpp
++++ b/runtime/src/gs/queue.cpp
+@@ -557,15 +557,35 @@
+ // the access go on. Windows only for now (a vectored handler runs before the crash filter of host/crash.cpp); elsewhere guard()
+ // says no and the caller takes the waiting path.
+ namespace {
+-bool (*g_guard_handler)(std::uintptr_t) = nullptr;
++int (*g_guard_handler)(std::uintptr_t) = nullptr;
++void (*g_guard_stepped)(std::uintptr_t) = nullptr;
+ thread_local std::uintptr_t g_fault_pc = 0;
+ thread_local unsigned g_fault_kind = 0;
++// PS2_TRIP_STEP (F-0044): the pages opened for the instruction being stepped (an access that spans two guarded pages faults twice
++// before the instruction ends, so more than one)
++thread_local std::uintptr_t g_step_pages[4] = {};
++thread_local unsigned g_step_count = 0;
+ #if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+ LONG CALLBACK guard_fault(EXCEPTION_POINTERS *e) {
++    if (e->ExceptionRecord->ExceptionCode == EXCEPTION_SINGLE_STEP && g_step_count) {
++        e->ContextRecord->EFlags &= ~0x100u;
++        const unsigned n = g_step_count;
++        g_step_count = 0;
++        for (unsigned i = 0; i < n; ++i)
++            if (g_guard_stepped) g_guard_stepped(g_step_pages[i]);
++        return EXCEPTION_CONTINUE_EXECUTION;
++    }
+     if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || e->ExceptionRecord->NumberParameters < 2 || !g_guard_handler) return EXCEPTION_CONTINUE_SEARCH;
+     g_fault_pc = static_cast<std::uintptr_t>(e->ContextRecord->Rip) - reinterpret_cast<std::uintptr_t>(GetModuleHandleA(nullptr));  // offset in ps2run
+     g_fault_kind = static_cast<unsigned>(e->ExceptionRecord->ExceptionInformation[0]);
+-    return g_guard_handler(static_cast<std::uintptr_t>(e->ExceptionRecord->ExceptionInformation[1])) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
++    const std::uintptr_t address = static_cast<std::uintptr_t>(e->ExceptionRecord->ExceptionInformation[1]);
++    const int r = g_guard_handler(address);
++    if (r == 2) {
++        if (g_step_count < 4) g_step_pages[g_step_count++] = address & ~static_cast<std::uintptr_t>(4095);
++        else std::fprintf(stderr, "[trip-step] more than 4 pages opened by one instruction: one stays open (the run is not exact)\n");
++        e->ContextRecord->EFlags |= 0x100u;  // trap after this one instruction
++    }
++    return r ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+ }
+ #endif
+ }
+@@ -583,7 +603,10 @@
+ #endif
+ }
+ 
+-void on_guard_fault(bool (*handler)(std::uintptr_t address)) { g_guard_handler = handler; }
++void on_guard_fault(int (*handler)(std::uintptr_t address), void (*stepped)(std::uintptr_t page)) {
++    g_guard_stepped = stepped;
++    g_guard_handler = handler;
++}
+ std::uintptr_t guard_fault_pc() { return g_fault_pc; }
+ unsigned guard_fault_kind() { return g_fault_kind; }
+ 
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -1248,6 +1248,7 @@
+     std::atomic<std::uint8_t *> lo{nullptr}, hi{nullptr};  // the bytes the download wrote
+     std::uint8_t *page_lo = nullptr, *page_hi = nullptr;  // the guarded pages around them (under g_mutex)
+     std::atomic<std::uint32_t> freed{0};                   // counts the times it was made right, for a thread that waits for another's
++    std::uint64_t armed_at = 0;                             // frame_count() (vblanks) when armed, for PS2_TRIP_STEP (under g_mutex)
+ };
+ std::recursive_mutex g_mutex;
+ Armed g_armed[kSlots];
+@@ -1258,6 +1259,30 @@
+     std::atomic<std::uint32_t> kept{0}, restored{0}, uploaded{0}, resolved{0}, touches{0};
+ } g_counts;
+ 
++// PS2_TRIP_STEP=1 (diagnostics, F-0044): a touch of a guarded page by the emulation thread outside the download's bytes (with 32
++// bytes of margin for wide accesses) does not make the download right: the page is opened for that one instruction (trap flag) and
++// guarded again after it. Then, for each download made right: the vblanks since it was armed, whether the drawing thread already had
++// it (no wait), and why (the game touched its bytes, a download into its pages, a conflict when arming).
++bool step_on() {
++    static const bool on = [] { const char *v = std::getenv("PS2_TRIP_STEP"); return v && std::atoi(v) != 0; }();
++    return on;
++}
++enum Cause : unsigned { kByTouch, kByDownload, kByArm, kCauses };
++struct StepCounts {
++    std::atomic<std::uint32_t> stepped{0}, age[kCauses][5]{}, ready[kCauses]{}, total[kCauses]{};
++} g_step;
++void step_report() {
++    static std::atomic<std::uint32_t> last{0};
++    const std::uint32_t n = g_step.total[kByTouch].load() + g_step.total[kByDownload].load() + g_step.total[kByArm].load();
++    if (n - last.load() < 1000 && n != 1) return;
++    last = n;
++    static const char *const names[kCauses] = {"touch", "download", "arm"};
++    std::fprintf(stderr, "[trip-step] frame %llu: %u made right, %u touches outside the bytes stepped over\n", static_cast<unsigned long long>(frame_count()), n, g_step.stepped.load());
++    for (unsigned c = 0; c < kCauses; ++c)
++        std::fprintf(stderr, "[trip-step]   by %-8s %6u: vblanks since armed 0:%u 1:%u 2:%u 3:%u 4+:%u; drawing thread had it already: %u\n", names[c], g_step.total[c].load(),
++                     g_step.age[c][0].load(), g_step.age[c][1].load(), g_step.age[c][2].load(), g_step.age[c][3].load(), g_step.age[c][4].load(), g_step.ready[c].load());
++}
++
+ bool log_every() {  // PS2_DEPTH_TRIP_LOG=2: after every event (tests/depth_trip.py)
+     static const bool on = [] {
+         const char *v = std::getenv("PS2_DEPTH_TRIP_LOG");
+@@ -1267,6 +1292,7 @@
+ }
+ 
+ void report() {
++    if (step_on()) step_report();
+     if (!log_on()) return;
+     static std::atomic<std::uint32_t> last{0};
+     const std::uint32_t kept = g_counts.kept.load();
+@@ -1351,7 +1377,7 @@
+ // memory and the guard dropped; one that another thread is making right is waited for (on its count, not on the mutex). So no thread
+ // ever waits for the drawing thread while holding g_mutex.
+ template <class Pick>
+-void resolve(Pick pick) {
++void resolve(Pick pick, Cause cause) {
+     for (;;) {
+         std::uint32_t mine[kSlots], ids[kSlots], n = 0, theirs = kSlots, seen = 0;
+         {
+@@ -1372,9 +1398,16 @@
+         }
+         if (!n && theirs == kSlots) return;
+         for (std::uint32_t i = 0; i < n; ++i) {
++            const bool had = g_slots[mine[i]].ready.load(std::memory_order_acquire) == ids[i];
+             const std::vector<std::uint8_t> real = fetch(mine[i], ids[i]);
+             std::lock_guard lock(g_mutex);
+             Armed &a = g_armed[mine[i]];
++            if (step_on()) {
++                const std::uint64_t age = frame_count() - a.armed_at;
++                g_step.age[cause][age < 4 ? age : 4].fetch_add(1);
++                if (had) g_step.ready[cause].fetch_add(1);
++                g_step.total[cause].fetch_add(1);
++            }
+             std::uint8_t *lo = a.lo.load(), *hi = a.hi.load();
+             queue::guard(a.page_lo, static_cast<std::size_t>(a.page_hi - a.page_lo), false);
+             if (real.size() == static_cast<std::size_t>(hi - lo)) std::memcpy(lo, real.data(), real.size());
+@@ -1396,9 +1429,9 @@
+ std::uint8_t *page_down(std::uint8_t *p) { return reinterpret_cast<std::uint8_t *>(reinterpret_cast<std::uintptr_t>(p) & ~(queue::guard_page() - 1)); }
+ std::uint8_t *page_up(std::uint8_t *p) { return page_down(p + queue::guard_page() - 1); }
+ 
+-bool on_fault(std::uintptr_t address) {
++int on_fault(std::uintptr_t address) {
+     const std::uintptr_t ram = reinterpret_cast<std::uintptr_t>(g_ram);
+-    if (address < ram || address >= ram + kRamSize) return false;
++    if (address < ram || address >= ram + kRamSize) return 0;
+     const std::uint32_t touch_n = g_counts.touches.fetch_add(1);
+     const auto covers = [&](const Armed &a) { return address >= reinterpret_cast<std::uintptr_t>(a.page_lo) && address < reinterpret_cast<std::uintptr_t>(a.page_hi); };
+     // PS2_TRIP_WHO=1 (diagnostics, F-0044): who touches a guarded download first. The first 40 touches and then one in 500: the touched
+@@ -1418,8 +1451,25 @@
+                      static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi), role == 0 ? "emulation" : role == 1 ? "vu" : "render",
+                      static_cast<unsigned long long>(queue::guard_fault_pc()));
+     }
++    if (step_on() && queue::role() == queue::Role::Emulation) {
++        // Only the emulation thread reads a download's bytes (F-0044, code reading): a touch of it away from them is let through
++        // for one instruction, and on_step guards the page again.
++        std::lock_guard lock(g_mutex);
++        bool far = true, any = false;
++        for (const Armed &a : g_armed) {
++            if (a.state.load() == kFree || !covers(a)) continue;
++            any = true;
++            const std::uintptr_t lo = reinterpret_cast<std::uintptr_t>(a.lo.load()), hi = reinterpret_cast<std::uintptr_t>(a.hi.load());
++            if (a.state.load() != kArmed || (address + 32 > lo && address < hi + 32)) far = false;
++        }
++        if (any && far) {
++            queue::guard(page_down(reinterpret_cast<std::uint8_t *>(address)), queue::guard_page(), false);
++            g_step.stepped.fetch_add(1);
++            return 2;
++        }
++    }
+     for (;;) {
+-        resolve(covers);
++        resolve(covers, kByTouch);
+         std::lock_guard lock(g_mutex);
+         bool held = false;
+         for (const Armed &a : g_armed) held = held || (a.state.load() != kFree && covers(a));
+@@ -1427,14 +1477,27 @@
+         // Nothing holds the page (any more): it was made right just now or by another thread meanwhile. Nothing else guards main
+         // memory, so open the page.
+         queue::guard(page_down(reinterpret_cast<std::uint8_t *>(address)), queue::guard_page(), false);
+-        return true;
++        return 1;
++    }
++}
++
++// After the stepped instruction (PS2_TRIP_STEP): the page is guarded again if a download still holds it. One being made right is
++// opened by its resolver under g_mutex, after this, so it is guarded again too.
++void on_step(std::uintptr_t page) {
++    std::lock_guard lock(g_mutex);
++    for (const Armed &a : g_armed) {
++        const std::uint32_t state = a.state.load();
++        if ((state == kArmed || state == kResolving) && page >= reinterpret_cast<std::uintptr_t>(a.page_lo) && page < reinterpret_cast<std::uintptr_t>(a.page_hi)) {
++            queue::guard(reinterpret_cast<std::uint8_t *>(page), queue::guard_page(), true);
++            return;
++        }
+     }
+ }
+ 
+ // Emulation side: every trip whose pages meet these bytes is made right first (a download into that memory).
+ void touch(const std::uint8_t *data, std::size_t bytes) {
+     if (!g_armed_count.load(std::memory_order_acquire)) return;
+-    resolve([&](const Armed &a) { return a.page_lo < data + bytes && data < a.page_hi; });
++    resolve([&](const Armed &a) { return a.page_lo < data + bytes && data < a.page_hi; }, kByDownload);
+ }
+ 
+ // Emulation side, for a depth download: true when it was left to the drawing thread.
+@@ -1444,14 +1507,14 @@
+     if (!enabled() || key.offset || !shape(key.buf, key.pos, key.reg, first, size, out) || out != bytes || !gpu::trip_supported()) return false;
+     std::uint8_t *lo = data, *hi = data + bytes, *page_lo = page_down(lo), *page_hi = page_up(hi);
+     if (page_lo < g_ram || page_hi > g_ram + kRamSize) return false;
+-    static const bool handler = (queue::on_guard_fault(on_fault), true);
++    static const bool handler = (queue::on_guard_fault(on_fault, on_step), true);
+     (void)handler;
+     const auto meets = [&](const Armed &a) { return a.page_lo < page_hi && page_lo < a.page_hi; };
+     // the same bytes again: the new download overwrites all of them, so the old ones are never seen; it takes the old one's slot
+     const auto same = [&](const Armed &a) { return a.state.load() == kArmed && a.lo.load() == lo && a.hi.load() == hi; };
+     for (bool full = false;;) {
+         // Trips in the way are made right first, with g_mutex released (only this thread arms, so they stay so).
+-        resolve([&](const Armed &a) { return full || (meets(a) && !same(a)); });
++        resolve([&](const Armed &a) { return full || (meets(a) && !same(a)); }, kByArm);
+         std::lock_guard lock(g_mutex);
+         std::uint32_t slot = kSlots;
+         bool busy = false;
+@@ -1476,6 +1539,7 @@
+         a.hi.store(hi);
+         a.page_lo = page_lo;
+         a.page_hi = page_hi;
++        a.armed_at = frame_count();
+         if (!replaced) g_armed_count.fetch_add(1);
+         a.state.store(kArmed);
+         const Payload p{key.buf, key.pos, key.reg, slot, g_next_id};

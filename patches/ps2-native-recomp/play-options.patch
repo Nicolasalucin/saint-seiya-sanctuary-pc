@@ -1,0 +1,173 @@
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -119,10 +119,31 @@
+                  "              [--trace-iop] [--trace-iop-hle] [--frames-dir dir] [--frame-every n] [--frame-at n]...\n"
+                  "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
+                  "              [--save-state frame:file] [--load-state file|newest] [--quick-dir dir] [--widescreen] [--patches file]\n"
+-                 "              [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n");
++                 "              [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n"
++                 "              [--mode normal|fast] [--fps native|50|60|120|180|240|unlimited] [--help]\n");
+     return 2;
+ }
+ 
++// --help: the two play options and their four combinations (F-0088). The text is plain ASCII on purpose (a console in any code page).
++int help() {
++    std::fprintf(stdout,
++                 "ps2run: opciones de juego (ver tambien las demas con un argumento invalido)\n"
++                 "  --mode normal|fast   modo grafico. normal (por defecto): 100 %% fiel a la PS2, imagen identica bit a bit.\n"
++                 "                       fast: perfil rapido (PS2_FAST_GFX=1), NO exacto: texturas sin mipmaps ni filtro, y sin leer de la GPU\n"
++                 "                       el punto del sol (el destello de lente se ve siempre). Mas cuadros por segundo, imagen algo distinta.\n"
++                 "  --fps native|50|60|120|180|240|unlimited   limite de cuadros. native (por defecto): el reloj nativo de la PS2, 50 o 60 Hz.\n"
++                 "                       50, 60, 120, 180, 240: tope fijo a ese valor (un tope igual al nativo cuenta como native); el sonido\n"
++                 "                       sale desfasado si no es el nativo. unlimited (o unlocked): sin limite (PS2_NO_LIMIT=1).\n"
++                 "                       Solo cambia algo en una ventana. Un tope por encima de lo que da el equipo no sube nada.\n"
++                 "Combinaciones tipicas:\n"
++                 "  normal + native      el juego tal cual, a su velocidad original (por defecto).\n"
++                 "  normal + unlimited   equipo moderno que sobra velocidad: sin ventana se midieron mas de 100 cuadros por segundo sin perder exactitud; con ventana, 60 en la PC de pruebas.\n"
++                 "  fast   + native      pensado para PC modestas; no se probo en una PC modesta real.\n"
++                 "  fast   + unlimited   la maxima velocidad (pruebas de rendimiento).\n"
++                 "Las variables de entorno siguen valiendo (PS2_FAST_GFX=1, PS2_NO_LIMIT=1, PS2_FPS_CAP=120); la opcion de la linea de comandos manda.\n");
++    return 0;
++}
++
+ #ifdef _WIN32
+ // On Windows ps2run is a window (GUI) program, so a double-click or a shortcut opens no console window. Such a program starts
+ // with no stdout or stderr unless its parent handed it a pipe or a file. This gives the output back where there is one:
+@@ -642,6 +663,45 @@
+     if (!ignored.empty()) g_switch_lines.push_back("[switches] ignored in " + shown + ": " + ignored);
+ }
+ 
++// --mode normal|fast and --fps native|50|60|120|180|240|unlimited (F-0088, F-0089): the two choices a player makes, over the PS2_* switches they stand for. A given
++// option wins over the environment (and over switches.txt); without it the environment counts as before. "unlocked" is still taken for "unlimited".
++// Returns false for a value it does not know.
++static bool apply_play_options(int argc, char **argv, bool from_disc) {
++    for (int i = from_disc ? 1 : 2; i < argc; ++i) {
++        const std::string a = argv[i];
++        if ((a == "--mode" || a == "--fps") && i + 1 < argc) {
++            const std::string v = argv[++i];
++            if (a == "--mode") {
++                if (v != "normal" && v != "fast") return false;
++                ps2::os::set_env("PS2_FAST_GFX", v == "fast" ? "1" : "0");
++            } else if (v == "native" || v == "50" || v == "60" || v == "120" || v == "180" || v == "240") {
++                ps2::os::set_env("PS2_NO_LIMIT", "0");
++                ps2::os::set_env("PS2_FPS_CAP", v == "native" ? "0" : v);
++            } else if (v == "unlimited" || v == "unlocked") {
++                ps2::os::set_env("PS2_NO_LIMIT", "1");
++                ps2::os::set_env("PS2_FPS_CAP", "0");
++            } else {
++                return false;
++            }
++        } else if (a == "--mode" || a == "--fps") {
++            return false;
++        }
++    }
++    return true;
++}
++
++// The line that says which combination is active, whatever set it (an option, the environment or switches.txt).
++static void log_play_mode() {
++    const auto on = [](const char *name) { const std::string v = ps2::os::env(name); return !v.empty() && v != "0"; };
++    const bool fast = ps2::os::env("PS2_FAST_GFX") == "1";
++    const bool parts = on("PS2_FAST_LVL0") || on("PS2_FAST_NOWRAP") || on("PS2_FAST_NEAREST") || on("PS2_FAST_SKIP8X8");
++    const double cap = std::atof(ps2::os::env("PS2_FPS_CAP").c_str());
++    char fps[32] = "native";
++    if (on("PS2_NO_LIMIT")) std::snprintf(fps, sizeof fps, "unlimited");
++    else if (cap >= 1.0 && cap <= 1000.0) std::snprintf(fps, sizeof fps, "%g", cap);
++    std::fprintf(stderr, "[play] Modo: %s | FPS: %s\n", fast ? "fast" : parts ? "custom (PS2_FAST_* sueltos, no exacto)" : "normal", fps);
++}
++
+ // The first lines of every log (window or headless) say how the runner was started: the arguments, which show the extras (--widescreen,
+ // --patches <file>) and the disc, and the PS2_* switches that change what it does. Both are read once, here, before anything changes
+ // the environment (the runner sets PS2_VU_RECORD and PS2_WINDOW_TITLE itself later; those are not the user's). Paths are shortened
+@@ -737,6 +797,13 @@
+ #ifdef _WIN32
+     ps2::host::reserve_crash_stack();
+ #endif
++    for (int i = 1; i < argc; ++i)
++        if (std::string(argv[i]) == "--help" || std::string(argv[i]) == "-h") {
++#ifdef _WIN32
++            connect_output();
++#endif
++            return help();
++        }
+     crash::install(after_crash);
+ #ifndef _WIN32
+     start_card_helper();
+@@ -818,7 +885,9 @@
+ #else
+     ps2::crash::test_parse(ps2::os::env("PS2_CRASH_TEST").c_str());  // as in the block above, a runner without a window
+ #endif
++    if (!apply_play_options(argc, argv, from_disc)) return usage();
+     log_start_lines(argc, argv);  // the first lines of the log: the arguments and the PS2_* switches
++    log_play_mode();
+     // the switches the runtime tests as plain flags, now that switches.txt is in the environment (a global filled when the program loads
+     // would miss the file's switches); after the log's first lines, so the [interp] line lands in the log copy too
+     ps2::read_switches();
+@@ -897,6 +966,7 @@
+         else if (a == "--replay-continue") ps2::g_options.replay_continue = true;
+         else if (a == "--rtc" && i + 1 < argc) ps2::g_options.rtc_epoch = std::strtoull(argv[++i], nullptr, 10);
+         else if (a == "--quick-dir" && i + 1 < argc) ps2::g_options.quick_dir = argv[++i];
++        else if ((a == "--mode" || a == "--fps") && i + 1 < argc) ++i;   // already applied by apply_play_options
+         else return usage();
+     }
+ #ifdef PS2_WINDOW
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -1409,6 +1409,26 @@
+     return on;
+ }
+ 
++// PS2_FPS_CAP=<n> (--fps 50|60|120|180|240, F-0089): the game runs at n frames per second, paced by the clock alone, one frame every 1/n s. The
++// sound is not steered then: away from the console's own rate it plays out of step, as with PS2_NO_LIMIT. A cap equal to the console's
++// rate (50 for a PAL game, 60 for an NTSC one) counts as native. PS2_NO_LIMIT wins over it. Empty or "0" is off; a value that is not a number
++// from 1 to 1000 is ignored.
++double fps_cap() {
++    static const double cap = [] {
++        const std::string value = ps2::os::env("PS2_FPS_CAP");
++        if (value.empty() || value == "0") return 0.0;
++        char *end = nullptr;
++        const double n = std::strtod(value.c_str(), &end);
++        if (end == value.c_str() || *end || n < 1.0 || n > 1000.0) {
++            std::fprintf(stderr, "[pace] PS2_FPS_CAP=%s is not a number from 1 to 1000: ignored\n", value.c_str());
++            return 0.0;
++        }
++        std::fprintf(stderr, "[pace] PS2_FPS_CAP=%g: the game is held to that many frames per second by the clock; the sound plays out of step\n", n);
++        return n;
++    }();
++    return cap;
++}
++
+ // PS2_PACE=audio: the sound device paces the game (the game waits while more than ~80 ms of sound is waiting), as before. A device
+ // that takes its sound in large blocks (wireless headsets over WASAPI) then makes the frames uneven: seven of 20 ms, one of 30 ms, one
+ // of 3 ms, about six times a second (measured with Urban Reign and a Corsair HS80), which shows as judder in every camera pan even
+@@ -1437,6 +1457,18 @@
+ 
+ void pace() {
+     if (no_limit()) return;
++    if (const double cap = fps_cap(); cap > 0.0 && cap != (ps2::g_options.pal ? 50.0 : 60.0)) {
++        const std::uint64_t cap_period = static_cast<std::uint64_t>(static_cast<double>(SDL_GetPerformanceFrequency()) / cap);
++        const std::uint64_t cap_now = SDL_GetPerformanceCounter();
++        // more than two frames behind (a load, a game that cannot reach the cap): start counting again from now rather than rushing to catch up
++        if (g_last && cap_now < g_last + 2 * cap_period) {
++            g_last += cap_period;
++            wait_until(g_last);
++        } else {
++            g_last = cap_now;
++        }
++        return;
++    }
+     static bool stuck = false;  // the device took no sound for a second; the clock paces the game until it takes some again
+     if (g_audio && !audio_paced() && !stuck) {
+         g_pipe->frame(audio_seconds());
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -6243,7 +6243,8 @@
+     // when our window is in front; Immediate does not. Normal play keeps Mailbox. PS2_PRESENT_MODE below still wins.
+     if (g_dx12_compiler) {
+         const std::string no_limit = os::env("PS2_NO_LIMIT");
+-        if (!no_limit.empty() && no_limit != "0")
++        const double fps_cap = std::strtod(os::env("PS2_FPS_CAP").c_str(), nullptr);   // PS2_FPS_CAP above 60 (--fps 120, 180, 240): Mailbox would wait for the refresh too
++        if ((!no_limit.empty() && no_limit != "0") || fps_cap > 60.0)
+             for (std::size_t i = 0; i < caps.presentModeCount; ++i)
+                 if (caps.presentModes[i] == WGPUPresentMode_Immediate) g_present_mode = WGPUPresentMode_Immediate;
+     }

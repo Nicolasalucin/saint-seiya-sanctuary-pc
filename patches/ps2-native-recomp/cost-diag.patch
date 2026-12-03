@@ -1,0 +1,614 @@
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -17,6 +17,7 @@
+ #include "ps2/ee_live.hpp"
+ #include "kernel.hpp"
+ #include "load_stats.hpp"
++#include "cost_diag.hpp"
+ #include "ps2/generated.hpp"
+ #include "ps2/memory.hpp"
+ #include "ps2/os.hpp"
+@@ -137,7 +138,10 @@
+         if (it == g_events.end() || it->at > t) return;
+         auto action = std::move(it->action);
+         g_events.erase(it);
+-        action();
++        {
++            PS2_COST_SCOPE(kEvents);
++            action();
++        }
+     }
+ }
+ 
+@@ -761,6 +765,7 @@
+ }
+ 
+ void sync_iop() {
++    PS2_COST_SCOPE(kIop);
+     const cost::Timer whole(cost::kSync);
+     const std::uint64_t t = now();
+     if (t > g_iop_synced) {
+--- a/runtime/src/kernel.cpp
++++ b/runtime/src/kernel.cpp
+@@ -1,4 +1,5 @@
+ #include "kernel.hpp"
++#include "cost_diag.hpp"
+ #include "dispatch_cache.hpp"
+ 
+ #include "hw.hpp"
+@@ -1474,7 +1475,10 @@
+ 
+ void syscall(Cpu &c, std::uint32_t pc) {
+     ++hw::g_slow_seq;  // a system call is something a waiting loop is not skipped over (hw.cpp, spin_watch)
+-    kernel::handle_syscall(c, pc);
++    {
++        PS2_COST_SCOPE(kSyscall);
++        kernel::handle_syscall(c, pc);
++    }
+     // On the console a system call returns with ERET, and an interrupt that is pending and enabled at that moment is taken at
+     // once, before the next instruction of the caller. That matters when the call itself unmasked it: EnableDmac(1) with the
+     // channel's status bit already set (a transfer that ended while the channel was masked) runs the DMAC handler right on
+--- a/runtime/src/dispatch.cpp
++++ b/runtime/src/dispatch.cpp
+@@ -1,4 +1,5 @@
+ #include "interp.hpp"
++#include "cost_diag.hpp"
+ 
+ #include "ps2/ee_live.hpp"
+ #include "ps2/generated.hpp"
+@@ -152,11 +153,19 @@
+ // Time is in rdtsc ticks (the share is what matters). Only the EE thread dispatches, so there is no lock. Off: one branch per dispatch.
+ struct EntryHeat {
+     struct Slot {
++#ifdef PS2_COST_DIAG
++        std::uint64_t cat[costdiag::kCats] = {};   // patch 28: ticks by exclusive category (cost_diag.hpp)
++#endif
+         std::uint64_t ticks = 0, n = 0, ns = 0, wait_ns = 0;   // ns and wait_ns: wall time and the emulation thread's wait inside it (patch 23, needs PS2_WAIT_STATS=1)
+     };
+     const char *path = std::getenv("PS2_ENTRY_HEAT");
+     std::uint64_t from = 0, to = ~0ull, last_tsc = 0, last_ns = 0, last_wait = 0;
+     std::uint32_t last_pc = 0;
++#ifdef PS2_COST_DIAG
++    std::uint64_t last_cat[costdiag::kCats] = {};
++    costdiag::Counts snap;   // F-0077: the VIF counters when the window opened
++    costdiag::IopCounts isnap;   // F-0080: the IOP counters when the window opened
++#endif
+     bool armed = false, dumped = false;
+     std::unordered_map<std::uint32_t, Slot> slots;
+     EntryHeat() {
+@@ -167,6 +176,9 @@
+     }
+     void hit(std::uint32_t pc) {
+         const std::uint64_t now = __builtin_ia32_rdtsc();
++#ifdef PS2_COST_DIAG
++        costdiag::settle(now);
++#endif
+         const std::uint64_t now_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+         const std::uint64_t wait = gs::queue::emu_wait_ns();
+         const std::uint64_t f = frames_run();
+@@ -174,16 +186,25 @@
+         if (armed) {
+             Slot &s = slots[last_pc];
+             s.ticks += now - last_tsc;
++#ifdef PS2_COST_DIAG
++            for (int k = 0; k < costdiag::kCats; ++k) s.cat[k] += costdiag::t.ticks[k] - last_cat[k];
++#endif
+             s.ns += now_ns - last_ns;
+             s.wait_ns += wait - last_wait;
+             ++s.n;
+         }
+         if (!in && armed) dump();   // the process may end without running static destructors: write when the window closes
++#ifdef PS2_COST_DIAG
++        if (in && !armed) { snap = costdiag::g_cnt; isnap = costdiag::g_icnt; }
++#endif
+         armed = in;
+         last_pc = pc;
+         last_tsc = now;
+         last_ns = now_ns;
+         last_wait = wait;
++#ifdef PS2_COST_DIAG
++        for (int k = 0; k < costdiag::kCats; ++k) last_cat[k] = costdiag::t.ticks[k];
++#endif
+     }
+     void dump() {
+         if (!path || dumped) return;
+@@ -209,6 +230,57 @@
+                              static_cast<unsigned long long>(v[i].second.n ? v[i].second.ticks / v[i].second.n : 0), static_cast<double>(v[i].second.ns) / 1e6,
+                              static_cast<double>(v[i].second.wait_ns) / 1e6, v[i].second.ns ? 100.0 * static_cast<double>(v[i].second.wait_ns) / static_cast<double>(v[i].second.ns) : 0.0);
+         }
++#ifdef PS2_COST_DIAG
++        {   // patch 28 cost-diag: the window's time by exclusive category, and the same split for the 60 entries that own the most time
++            std::uint64_t cat_total[costdiag::kCats] = {};
++            for (const auto &e : v) for (int k = 0; k < costdiag::kCats; ++k) cat_total[k] += e.second.cat[k];
++            const double ms_per_tick = tt ? static_cast<double>(tns) / static_cast<double>(tt) / 1e6 : 0.0;
++            const double frames = to > from && to != ~0ull ? static_cast<double>(to - from) : 0.0;
++            std::fprintf(f, "# cost-diag categories over the window (ms total; ms per frame):");
++            for (int k = 0; k < costdiag::kCats; ++k)
++                std::fprintf(f, " %s %.1f (%.3f)", costdiag::kNames[k], static_cast<double>(cat_total[k]) * ms_per_tick, frames > 0 ? static_cast<double>(cat_total[k]) * ms_per_tick / frames : 0.0);
++            {   // F-0077 step 0: VIF1 event counts per frame over the window (emulation thread; units: events/frame unless marked)
++                const costdiag::Counts &n = costdiag::g_cnt;
++                const double fr = frames > 0 ? frames : 1.0;
++                auto d = [&](std::uint64_t a, std::uint64_t b) { return static_cast<double>(a - b) / fr; };
++                std::fprintf(f, "\n# vif-diag per frame: execs %.1f | transfer_words calls vif0 %.1f vif1 %.1f | fast %.1f (2-word %.1f, words %.1f, leftover->assign %.1f of %.1f words) | slow(pending) %.1f (2-word %.1f, stalled %.1f, words %.1f)",
++                             d(n.execs, snap.execs), d(n.tw_calls[0], snap.tw_calls[0]), d(n.tw_calls[1], snap.tw_calls[1]), d(n.tw_fast, snap.tw_fast), d(n.tw_fast_two, snap.tw_fast_two),
++                             d(n.tw_fast_words, snap.tw_fast_words), d(n.tw_left, snap.tw_left), d(n.tw_left_words, snap.tw_left_words), d(n.tw_slow, snap.tw_slow), d(n.tw_slow_two, snap.tw_slow_two),
++                             d(n.tw_slow_stalled, snap.tw_slow_stalled), d(n.tw_slow_words, snap.tw_slow_words));
++                std::fprintf(f, "\n# vif-diag per frame: act_cmd UNPACK %.1f msgs %.1f KiB | MPG %.1f msgs %.1f KiB | DIRECT %.1f msgs %.1f KiB | buf grew %.1f times, zero-filled %.1f KiB | dry unpacks %.1f, of them STMOD>=2 %.1f (%.1f elements)",
++                             d(n.act_msgs[0], snap.act_msgs[0]), d(n.act_bytes[0], snap.act_bytes[0]) / 1024.0, d(n.act_msgs[1], snap.act_msgs[1]), d(n.act_bytes[1], snap.act_bytes[1]) / 1024.0,
++                             d(n.act_msgs[2], snap.act_msgs[2]), d(n.act_bytes[2], snap.act_bytes[2]) / 1024.0, d(n.act_grow, snap.act_grow), d(n.act_zero_bytes, snap.act_zero_bytes) / 1024.0,
++                             d(n.dry_unpacks, snap.dry_unpacks), d(n.dry_m2, snap.dry_m2), d(n.dry_m2_elems, snap.dry_m2_elems));
++                std::fprintf(f, "\n# vif-diag per frame: vu ring (emulation producer) posts %.1f, %.1f KiB, publishes %.1f, spilled %.1f",
++                             d(n.vu_posts, snap.vu_posts), d(n.vu_post_bytes, snap.vu_post_bytes) / 1024.0, d(n.vu_publishes, snap.vu_publishes), d(n.vu_spilled, snap.vu_spilled));
++                {   // F-0080 step 0: IOP side of sync_iop per frame (counters of the emulation thread)
++                    const costdiag::IopCounts &q = costdiag::g_icnt;
++                    auto e = [&](std::uint64_t a, std::uint64_t b) { return static_cast<double>(a - b) / fr; };
++                    std::fprintf(f, "\n# iop-diag per frame: run() calls %.1f, loop turns %.1f, interpreter entries %.1f, IOP cycles %.0f | current() calls %.1f | events: jobs %.1f, std::function %.1f, deferred %.1f"
++                                 " | calls out of the interpreter %.1f (slow loads %.1f, slow stores %.1f, syscalls %.1f, HLE %.1f) | one-by-one steps %.1f | blocks: entered %.1f, revalidated %.1f (%.0f words compared), built %.2f",
++                                 e(q.runs, isnap.runs), e(q.loops, isnap.loops), e(q.exec_calls, isnap.exec_calls), e(q.cycles, isnap.cycles), e(q.current_calls, isnap.current_calls), e(q.ev_job, isnap.ev_job),
++                                 e(q.ev_action, isnap.ev_action), e(q.ev_deferred, isnap.ev_deferred), e(q.calls_out, isnap.calls_out), e(q.slow_loads, isnap.slow_loads), e(q.slow_stores, isnap.slow_stores),
++                                 e(q.syscalls, isnap.syscalls), e(q.hle_calls, isnap.hle_calls), e(q.steps, isnap.steps), e(q.block_enters, isnap.block_enters), e(q.block_revals, isnap.block_revals),
++                                 e(q.bv_words, isnap.bv_words), e(q.blocks_built, isnap.blocks_built));
++                    std::fprintf(f, "\n# iop-diag per frame: hw reads [spu2 ohci sio2 ilink irq dma timer other]:");
++                    for (int k = 0; k < 8; ++k) std::fprintf(f, " %.1f", e(q.hw_reads[k], isnap.hw_reads[k]));
++                    std::fprintf(f, " | hw writes:");
++                    for (int k = 0; k < 8; ++k) std::fprintf(f, " %.1f", e(q.hw_writes[k], isnap.hw_writes[k]));
++                }
++            }
++            std::fprintf(f, "\n# cost-diag by entry, top 60 by time: pc ticks%% entries wall_ms, then the share of the entry's time in each category:");
++            for (int k = 0; k < costdiag::kCats; ++k) std::fprintf(f, " %s%%", costdiag::kNames[k]);
++            std::fprintf(f, "\n");
++            const std::size_t k60 = std::min<std::size_t>(60, v.size());
++            std::partial_sort(v.begin(), v.begin() + k60, v.end(), [](const auto &a, const auto &b) { return a.second.ticks > b.second.ticks; });
++            for (std::size_t i = 0; i < k60; ++i) {
++                const Slot &s = v[i].second;
++                std::fprintf(f, "%08X %6.2f %llu %.1f", v[i].first, tt ? 100.0 * static_cast<double>(s.ticks) / static_cast<double>(tt) : 0.0, static_cast<unsigned long long>(s.n), static_cast<double>(s.ns) / 1e6);
++                for (int k = 0; k < costdiag::kCats; ++k) std::fprintf(f, " %.1f", s.ticks ? 100.0 * static_cast<double>(s.cat[k]) / static_cast<double>(s.ticks) : 0.0);
++                std::fprintf(f, "\n");
++            }
++        }
++#endif
+         std::fclose(f);
+     }
+     ~EntryHeat() { dump(); }
+--- a/runtime/src/vif.cpp
++++ b/runtime/src/vif.cpp
+@@ -1,4 +1,5 @@
+ #include "vif.hpp"
++#include "cost_diag.hpp"
+ 
+ #include "dmac.hpp"
+ #include "gs/gif.hpp"
+@@ -512,6 +513,10 @@
+ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c) {
+     Unit &u = c.u;
+     const bool dry = c.dry;
++    PS2_DIAG(if (dry) {
++        ++costdiag::g_cnt.dry_unpacks;
++        if (u.mode >= 2) { ++costdiag::g_cnt.dry_m2; costdiag::g_cnt.dry_m2_elems += ((cmd >> 16) & 0xFFu) ? ((cmd >> 16) & 0xFFu) : 256u; }
++    });
+     if (dry && u.mode < 2) {
+         u.num = 0;
+         return;
+@@ -658,6 +663,14 @@
+         tail_bytes = static_cast<std::size_t>(tail->qwc) * 16;
+     }
+     const std::size_t ticket_bytes = st.has_ticket ? sizeof(gs::TripTicket) : 0;
++    PS2_DIAG({
++        const std::uint32_t o = (cmd >> 24) & 0x7Fu;
++        const int k = o == 0x4A ? 1 : (o == 0x50 || o == 0x51) ? 2 : 0;
++        const std::size_t want = sizeof st + ticket_bytes + words * 4 + tail_bytes;
++        ++costdiag::g_cnt.act_msgs[k];
++        costdiag::g_cnt.act_bytes[k] += want;
++        if (want > buf.size()) { ++costdiag::g_cnt.act_grow; costdiag::g_cnt.act_zero_bytes += want - buf.size(); }
++    });
+     buf.resize(sizeof st + ticket_bytes + words * 4 + tail_bytes);
+     std::uint8_t *p = buf.data();
+     std::memcpy(p, &st, sizeof st);
+@@ -683,6 +696,7 @@
+         if (!keep) flush_vu(1);
+     }
+     u.code = cmd;
++    PS2_DIAG(if (!c.vu_thread && unit == 1) ++costdiag::g_cnt.execs);
+     if (!c.vu_thread) ++g_commands[unit][op];
+     if (split(unit) && (op == 0x4A || op == 0x50 || op == 0x51 || (op & 0x60u) == 0x60u)) {
+         std::size_t words = data_words(cmd, u);
+@@ -882,6 +896,7 @@
+ // `count` words, not quadwords: the 64 bits of a DMA tag that a chain with the tag transfer enabled sends ahead of its data are two
+ // words, and a command waiting for data (an UNPACK that spans several tags) takes exactly those two.
+ void transfer_words(int unit, const std::uint32_t *words, std::uint32_t count) {
++    PS2_COST_SCOPE(kVif);
+     if (count & kTicketWords) [[unlikely]] {  // the vector thread: a depth trip's ticket from transfer_trip
+         take_ticket(words, count & ~kTicketWords);
+         return;
+@@ -917,11 +932,24 @@
+         }
+     }
+     g_hist[hist_index(unit)].received += count;
++    PS2_DIAG(if (!on_vu_thread()) ++costdiag::g_cnt.tw_calls[unit]);
+     if (u.pending.empty() && !u.stalled) {
+         const std::size_t pos = run(unit, words, count, g_hist[hist_index(unit)].received - count);
++        PS2_DIAG(if (!on_vu_thread() && unit == 1) {
++            ++costdiag::g_cnt.tw_fast;
++            costdiag::g_cnt.tw_fast_words += count;
++            if (count == 2) ++costdiag::g_cnt.tw_fast_two;
++            if (pos < count) { ++costdiag::g_cnt.tw_left; costdiag::g_cnt.tw_left_words += count - pos; }
++        });
+         if (pos < count) u.pending.assign(words + pos, words + count);
+         return;
+     }
++    PS2_DIAG(if (!on_vu_thread() && unit == 1) {
++        ++costdiag::g_cnt.tw_slow;
++        costdiag::g_cnt.tw_slow_words += count;
++        if (count == 2) ++costdiag::g_cnt.tw_slow_two;
++        if (u.stalled) ++costdiag::g_cnt.tw_slow_stalled;
++    });
+     const std::size_t old = u.pending.size();
+     u.pending.resize(old + static_cast<std::size_t>(count));
+     std::memcpy(u.pending.data() + old, words, static_cast<std::size_t>(count) * 4);
+@@ -933,6 +961,7 @@
+ }
+ 
+ bool transfer_trip(int unit, const std::uint8_t *data, std::uint32_t qwc, const gs::TripTicket &ticket) {
++    PS2_COST_SCOPE(kVif);
+     if (unit != 1 || on_vu_thread() || !waits_for_direct(g_units[1], qwc)) return false;
+     if (shadow(1) && !split_enabled()) gs::queue::vu().post(gs::queue::kVif1, kTicketWords | qwc, 0, &ticket, sizeof ticket);
+     const Tail tail{data, split(1) ? &ticket : nullptr, qwc};
+@@ -947,6 +976,7 @@
+ }
+ 
+ std::uint32_t read(int unit, std::uint32_t reg) {
++    PS2_COST_SCOPE(kVif);
+     const Unit &u = state(unit);
+     switch (reg) {
+     case 0x00: {
+@@ -986,6 +1016,7 @@
+ }
+ 
+ void write(int unit, std::uint32_t reg, std::uint32_t value) {
++    PS2_COST_SCOPE(kVif);
+     if (shadow(unit)) gs::queue::vu().post(gs::queue::kVif1Write, reg, value, nullptr, 0);
+     Unit &u = state(unit);
+     switch (reg) {
+--- a/runtime/src/dmac.cpp
++++ b/runtime/src/dmac.cpp
+@@ -1,4 +1,5 @@
+ #include "dmac.hpp"
++#include "cost_diag.hpp"
+ 
+ #include "kernel.hpp"
+ 
+@@ -156,6 +157,7 @@
+ }
+ 
+ void run_from_spr_chain() {
++    PS2_COST_SCOPE(kDmac);
+     Channel &c = g_ch[8];
+     const bool tie = c.chcr & 0x80u;
+     bool end = false;
+@@ -198,6 +200,7 @@
+ }
+ 
+ void run_normal(int ch) {
++    PS2_COST_SCOPE(kDmac);
+     Channel &c = g_ch[ch];
+     std::uint32_t read_qwc = 0;
+     if (ch == 8) {
+@@ -248,6 +251,7 @@
+ }
+ 
+ void run_chain(int ch) {
++    PS2_COST_SCOPE(kDmac);
+     Channel &c = g_ch[ch];
+     const bool mfifo = ch == 1 && mfifo_vif1();
+     if (c.qwc) {
+@@ -366,6 +370,7 @@
+ }
+ 
+ void start(int ch) {
++    PS2_COST_SCOPE(kDmac);
+     Channel &c = g_ch[ch];
+     c.paused = false;
+     c.tag_end = c.qwc && chain_ends_after_current(c);
+@@ -548,6 +553,7 @@
+ }
+ 
+ void write(std::uint32_t a, std::uint32_t v) {
++    PS2_COST_SCOPE(kDmac);
+     switch (a) {
+     case 0x1000E000u: g_ctrl = v; return;
+     case 0x1000E020u: g_pcr = v; return;
+--- a/runtime/src/gs/queue.cpp
++++ b/runtime/src/gs/queue.cpp
+@@ -1,4 +1,5 @@
+ #include "queue.hpp"
++#include "../cost_diag.hpp"
+ 
+ #include "ps2/hitch.hpp"
+ 
+@@ -119,6 +120,7 @@
+ std::uint64_t emu_wait_ns() { return emu_wait_total(); }
+ 
+ void wait(std::atomic<std::uint32_t> &value, std::uint32_t seen, Wait why) {
++    PS2_COST_SCOPE(kWait);
+     const std::uint64_t t0 = wait_stats() ? now_ns() : 0;
+ #ifdef __EMSCRIPTEN__
+     emscripten_futex_wait(&value, seen, INFINITY);
+@@ -173,6 +175,11 @@
+ }
+ 
+ void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes) {
++    PS2_DIAG(if (this != &g_render && g_role == Role::Emulation) {
++        ++costdiag::g_cnt.vu_posts;
++        costdiag::g_cnt.vu_post_bytes += sizeof(Header) + align16(bytes);
++        if (sizeof(Header) + align16(bytes) > spill_above_) ++costdiag::g_cnt.vu_spilled;
++    });
+     if (lender_ && bytes >= kLendMin && static_cast<const std::uint8_t *>(data) >= lender_->window_lo_ &&
+         static_cast<const std::uint8_t *>(data) + bytes <= lender_->window_hi_) {
+         post_lent(type, arg0, arg1, data, bytes);
+@@ -287,6 +294,7 @@
+ // the load is a plain read of a line the consumer writes only when it goes to sleep.
+ void Ring::publish(bool force) {
+     if (qs_on()) g_qs[this == &g_render ? 0 : 1].publishes.fetch_add(1, std::memory_order_relaxed);
++    PS2_DIAG(if (this != &g_render && g_role == Role::Emulation) ++costdiag::g_cnt.vu_publishes);
+     const std::uint64_t before = published_;
+     published_ = write_;
+     head_.store(write_, std::memory_order_seq_cst);
+--- a/runtime/src/iop/cpu.cpp
++++ b/runtime/src/iop/cpu.cpp
+@@ -1,5 +1,6 @@
+ #include "iop.hpp"
+ #include "kernel.hpp"
++#include "../cost_diag.hpp"
+ 
+ #include <cstdio>
+ #include <cstdlib>
+@@ -219,6 +220,7 @@
+         }
+         ++n;
+     }
++    PS2_DIAG(++costdiag::g_icnt.blocks_built);
+     const auto at = static_cast<std::uint32_t>(g_arena.size());
+     g_arena.resize(at + kHeadOps + n + 1);
+     head(at) = BlockHead{g_epoch, p, static_cast<std::uint16_t>(n), static_cast<std::uint16_t>(n ? n : 1), {0, 0}, {0, 0}};
+@@ -236,6 +238,7 @@
+ // the block's words are still the words in RAM
+ inline bool block_valid(std::uint32_t at) {
+     const BlockHead &h = head(at);
++    PS2_DIAG(++costdiag::g_icnt.block_revals; costdiag::g_icnt.bv_words += h.words);
+     const BlockOp *want = g_arena.data() + at + kHeadOps;
+     const std::uint8_t *have = g_ram + h.p;
+     std::uint32_t diff = 0;
+@@ -287,6 +290,7 @@
+     }();
+     const char *const block_code = static_cast<const char *>(kBlockCode[0]);
+     ++g_epoch;  // anything may have written RAM since the last call
++    PS2_DIAG_E(exec_calls);
+     std::int64_t budget = budget_out;
+     std::uint32_t next = c.pc, after = c.npc;  // c.pc and c.npc
+     std::uint32_t *const r = c.r;
+@@ -299,7 +303,7 @@
+     std::uint32_t cur_at = 0, from_at = 0, from_slot = 0, from_generation = 0, at = 0;
+ 
+ #define SAVE() (c.pc = next, c.npc = after)
+-#define LOAD() (next = c.pc, after = c.npc, ++g_epoch)  // after every call out of the interpreter
++#define LOAD() (next = c.pc, after = c.npc, ++g_epoch, PS2_DIAG_E(calls_out))  // after every call out of the interpreter
+ #define LEAVE()                                                                                                                  \
+     do {                                                                                                                         \
+         SAVE();                                                                                                                  \
+@@ -317,6 +321,7 @@
+ #define STEP()                                                                                                                   \
+     do {                                                                                                                         \
+         if (budget-- <= 0) LEAVE();                                                                                              \
++        PS2_DIAG_E(steps); \
+         pc = next;                                                                                                               \
+         if (probing) {                                                                                                           \
+             const std::uint32_t a_ = pc & (kRamSize - 1);                                                                        \
+@@ -355,6 +360,7 @@
+             out = v_;                                                                                                            \
+         } else {                                                                                                                 \
+             SAVE();                                                                                                              \
++            PS2_DIAG_E(slow_loads); \
+             out = slow(a_);                                                                                                      \
+             LOAD();                                                                                                              \
+         }                                                                                                                        \
+@@ -368,6 +374,7 @@
+             if (code_line(p_ & (kRamSize - 1)) || code_line((p_ + sizeof(type) - 1) & (kRamSize - 1))) ++g_epoch;                \
+         } else {                                                                                                                 \
+             SAVE();                                                                                                              \
++            PS2_DIAG_E(slow_stores); \
+             slow(a_, v_);                                                                                                        \
+             LOAD();                                                                                                              \
+         }                                                                                                                        \
+@@ -405,6 +412,7 @@
+ }
+ enter: {
+     const BlockHead &h = head(at);
++    PS2_DIAG_E(block_enters);
+     if (h.n == 0 || budget < h.n) goto step;
+     budget -= h.n;
+     bn = h.n;
+@@ -596,7 +604,7 @@
+ op_srav: r[rd] = static_cast<std::uint32_t>(static_cast<std::int32_t>(r[rt]) >> (r[rs] & 31u)); NEXT();
+ op_jr: after = r[rs]; NEXT();
+ op_jalr: { const std::uint32_t t = r[rs]; r[rd] = pc + 8; after = t; NEXT(); }
+-op_syscall: SAVE(); kernel::syscall(c, pc); LOAD(); NEXT();
++op_syscall: PS2_DIAG_E(syscalls); SAVE(); kernel::syscall(c, pc); LOAD(); NEXT();
+ op_break: std::fprintf(stderr, "[iop] break at 0x%08X\n", pc); NEXT();
+ op_mfhi: r[rd] = c.hi; NEXT();
+ op_mthi: c.hi = r[rs]; NEXT();
+@@ -703,6 +711,7 @@
+     after = next + 4;
+     SAVE();
+     r[0] = 0;
++    PS2_DIAG_E(hle_calls);
+     call_hle(c, w & 0x03FFFFFFu);
+     LOAD();
+     r[0] = 0;
+--- a/runtime/src/iop/kernel.cpp
++++ b/runtime/src/iop/kernel.cpp
+@@ -5,6 +5,7 @@
+ #include "sio2.hpp"
+ #include "spu2.hpp"
+ #include "../load_stats.hpp"
++#include "../cost_diag.hpp"
+ 
+ #include "ps2/state.hpp"
+ 
+@@ -310,6 +311,7 @@
+ }
+ 
+ Thread *current() {
++    PS2_DIAG_E(current_calls);
+     auto it = g_threads.find(g_current);
+     return it == g_threads.end() ? nullptr : &it->second;
+ }
+@@ -653,8 +655,10 @@
+     g_ee_remainder += ee_cycles;
+     g_target += g_ee_remainder / kClockDivider;
+     g_ee_remainder %= kClockDivider;
++    PS2_DIAG_E(runs);
+     std::vector<Event> deferred;
+     while (g_now < g_target) {
++        PS2_DIAG_E(loops);
+         deferred.clear();
+         const Thread *running = current();
+         // A thread inside CpuSuspendIntr cannot be preempted: interrupt delivery and thread
+@@ -669,12 +673,14 @@
+                 // Software events wait for CpuResumeIntr; hardware that is independent of interrupts
+                 // must not be stuck behind them, or a guest polling SPU2/DMA inside a critical section
+                 // deadlocks (Dynasty Warriors 4 waits like that for a voice's NAX).
++                PS2_DIAG_E(ev_deferred);
+                 deferred.push_back(due);
+                 g_events.pop();
+                 continue;
+             }
+             g_events.pop();
+             const cost::Timer job_time(cost::kIopJobs);
++            PS2_DIAG(if (due.job.kind) ++costdiag::g_icnt.ev_job; else ++costdiag::g_icnt.ev_action);
+             if (due.job.kind) g_jobs[due.job.kind](due.job);
+             else due.action();
+         }
+@@ -697,6 +703,7 @@
+             const cost::Timer exec_time(cost::kIopExec);
+             execute(g_cpu, budget);
+         }
++        PS2_DIAG(costdiag::g_icnt.cycles += static_cast<std::uint64_t>(given - std::max<std::int64_t>(0, budget)));
+         if (cost::on()) cost::g_exec_cycles += static_cast<std::uint64_t>(given - std::max<std::int64_t>(0, budget));
+         g_now += static_cast<std::uint64_t>(std::max<std::int64_t>(1, given - std::max<std::int64_t>(0, budget)));
+     }
+--- a/runtime/src/iop/hw.cpp
++++ b/runtime/src/iop/hw.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "iop.hpp"
+ #include "kernel.hpp"
++#include "../cost_diag.hpp"
+ #include "sio2.hpp"
+ #include "spu2.hpp"
+ 
+@@ -296,7 +297,23 @@
+     g_regs[a] = v;
+ }
+ 
++#ifdef PS2_COST_DIAG
++// F-0080: which register region an access goes to (costdiag::IopCounts); only the classification, nothing is read or written
++static int diag_region(std::uint32_t a) {
++    if (a >= 0x1F900000u && a < 0x1F900800u) return 0;
++    if (a >= 0x1F801600u && a < 0x1F801660u) return 1;
++    if (a >= 0x1F808200u && a < 0x1F808280u) return 2;
++    if (a >= kIlink && a < kIlinkEnd) return 3;
++    if (a == kIStat || a == kIMask || a == kICtrl || a == kDicr || a == kDicr2) return 4;
++    std::uint32_t reg = 0;
++    if (dma_channel(a, reg) >= 0) return 5;
++    if ((a >= 0x1F801100u && a < 0x1F801130u) || (a >= 0x1F801480u && a < 0x1F8014B0u)) return 6;
++    return 7;
++}
++#endif
++
+ std::uint32_t read(std::uint32_t a, unsigned size) {
++    PS2_DIAG(++costdiag::g_icnt.hw_reads[diag_region(a)]);
+     if (a >= 0x1F900000u && a < 0x1F900800u) return spu2::read(a, size);
+     if (a >= 0x1F801600u && a < 0x1F801660u) return ohci_read(a);
+     if (a >= 0x1F808200u && a < 0x1F808280u) return sio2::read(a);
+@@ -338,6 +355,7 @@
+ }
+ 
+ void write(std::uint32_t a, std::uint32_t v, unsigned size) {
++    PS2_DIAG(++costdiag::g_icnt.hw_writes[diag_region(a)]);
+     if (a >= 0x1F900000u && a < 0x1F900800u) { spu2::write(a, v, size); return; }
+     if (a >= 0x1F801600u && a < 0x1F801660u) { ohci_write(a, v); return; }
+     if (a >= 0x1F808200u && a < 0x1F808280u) { sio2::write(a, v); return; }
+--- /dev/null
++++ b/runtime/src/cost_diag.hpp
+@@ -0,0 +1,71 @@
++#pragma once
++// Diagnostic (Saint Seiya port, patch 28 cost-diag). Compiled only with -DPS2_COST_DIAG (a build of its own, build-diag); without the macro every
++// PS2_COST_SCOPE below is `((void)0)` and the build is the one it was before. With it, the emulation thread's time is split into EXCLUSIVE
++// categories: a scope charges what ran since the last mark to the category it interrupts, so a VIF transfer inside a DMA kick counts as VIF and
++// the DMA's own work as DMAC. Time outside every scope is "game" (guest code, plus the runtime work no scope covers: other hardware
++// registers, FPU, GS registers). State is per thread (the vector thread calls vif::transfer_words too); entry-heat (dispatch.cpp) reads the
++// emulation thread's. Times are rdtsc ticks. Known limit: guest code that runs inside a scope (an interrupt handler called from an event, a
++// callback of a system call) counts for that scope's category.
++#ifdef PS2_COST_DIAG
++#include <cstdint>
++namespace ps2::costdiag {
++enum Cat { kGame, kEvents, kIop, kVif, kDmac, kSyscall, kWait, kCats };
++inline constexpr const char *kNames[kCats] = {"game", "events", "iop", "vif", "dmac", "sys", "wait"};
++struct State {
++    std::uint64_t ticks[kCats] = {};
++    std::uint64_t mark = 0;
++    int cur = kGame;
++};
++inline thread_local State t;
++// Step 0 of the VIF study (F-0077): event counters of the emulation thread's VIF1 work, read by the entry-heat dump as a difference over its window.
++// Written only by the emulation thread (every site checks it), read by the same thread at the dump: plain integers.
++struct Counts {
++    std::uint64_t tw_calls[2] = {}, tw_fast = 0, tw_fast_two = 0, tw_fast_words = 0, tw_left = 0, tw_left_words = 0;
++    std::uint64_t tw_slow = 0, tw_slow_two = 0, tw_slow_stalled = 0, tw_slow_words = 0;
++    std::uint64_t execs = 0, dry_unpacks = 0, dry_m2 = 0, dry_m2_elems = 0;
++    std::uint64_t act_msgs[3] = {}, act_bytes[3] = {}, act_grow = 0, act_zero_bytes = 0;   // [0] UNPACK, [1] MPG, [2] DIRECT
++    std::uint64_t vu_posts = 0, vu_post_bytes = 0, vu_publishes = 0, vu_spilled = 0;
++};
++inline Counts g_cnt;
++// Step 0 of the IOP study (F-0080): event counters of the IOP side of sync_iop (iop::run, the interpreter, hw::read/write). All on the emulation
++// thread. hw_reads/hw_writes by region: 0 SPU2, 1 OHCI, 2 SIO2, 3 ILINK, 4 interrupt registers (I_STAT, I_MASK, I_CTRL, DICR, DICR2), 5 DMA channel
++// registers, 6 the two timer counters read as `now`, 7 anything else (the g_regs map and report()'s set).
++struct IopCounts {
++    std::uint64_t runs = 0, loops = 0, cycles = 0, current_calls = 0, ev_job = 0, ev_action = 0, ev_deferred = 0;
++    std::uint64_t exec_calls = 0, calls_out = 0, slow_loads = 0, slow_stores = 0, steps = 0, block_enters = 0, block_revals = 0, bv_words = 0, blocks_built = 0;
++    std::uint64_t syscalls = 0, hle_calls = 0, hw_reads[8] = {}, hw_writes[8] = {};
++};
++inline IopCounts g_icnt;
++inline std::uint64_t now() { return __builtin_ia32_rdtsc(); }
++// charges what ran since the last mark to the current category (call it before reading the totals)
++inline void settle(std::uint64_t at) {
++    if (!t.mark) t.mark = at;
++    t.ticks[t.cur] += at - t.mark;
++    t.mark = at;
++}
++class Scope {
++public:
++    explicit Scope(Cat c) {
++        settle(now());
++        prev_ = t.cur;
++        t.cur = c;
++    }
++    ~Scope() {
++        settle(now());
++        t.cur = prev_;
++    }
++    Scope(const Scope &) = delete;
++    Scope &operator=(const Scope &) = delete;
++
++private:
++    int prev_;
++};
++}  // namespace ps2::costdiag
++#define PS2_COST_SCOPE(cat) ::ps2::costdiag::Scope ps2_cost_scope_(::ps2::costdiag::cat)
++#define PS2_DIAG(...) do { __VA_ARGS__; } while (0)
++#define PS2_DIAG_E(field) ((void)(++::ps2::costdiag::g_icnt.field))   // an expression (inside a comma list)
++#else
++#define PS2_COST_SCOPE(cat) ((void)0)
++#define PS2_DIAG(...) ((void)0)
++#define PS2_DIAG_E(field) ((void)0)
++#endif

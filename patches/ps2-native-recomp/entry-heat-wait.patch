@@ -1,0 +1,103 @@
+--- a/runtime/src/dispatch.cpp
++++ b/runtime/src/dispatch.cpp
+@@ -5,9 +5,11 @@
+ #include "ps2/os.hpp"
+ #include "ps2/system.hpp"
+ #include "dispatch_cache.hpp"
++#include "gs/queue.hpp"
+ 
+ #include <algorithm>
+ #include <array>
++#include <chrono>
+ #include <map>
+ #include <mutex>
+ #include <cstdio>
+@@ -150,10 +152,10 @@
+ // Time is in rdtsc ticks (the share is what matters). Only the EE thread dispatches, so there is no lock. Off: one branch per dispatch.
+ struct EntryHeat {
+     struct Slot {
+-        std::uint64_t ticks = 0, n = 0;
++        std::uint64_t ticks = 0, n = 0, ns = 0, wait_ns = 0;   // ns and wait_ns: wall time and the emulation thread's wait inside it (patch 23, needs PS2_WAIT_STATS=1)
+     };
+     const char *path = std::getenv("PS2_ENTRY_HEAT");
+-    std::uint64_t from = 0, to = ~0ull, last_tsc = 0;
++    std::uint64_t from = 0, to = ~0ull, last_tsc = 0, last_ns = 0, last_wait = 0;
+     std::uint32_t last_pc = 0;
+     bool armed = false, dumped = false;
+     std::unordered_map<std::uint32_t, Slot> slots;
+@@ -165,38 +167,47 @@
+     }
+     void hit(std::uint32_t pc) {
+         const std::uint64_t now = __builtin_ia32_rdtsc();
++        const std::uint64_t now_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++        const std::uint64_t wait = gs::queue::emu_wait_ns();
+         const std::uint64_t f = frames_run();
+         const bool in = f >= from && f < to;
+         if (armed) {
+             Slot &s = slots[last_pc];
+             s.ticks += now - last_tsc;
++            s.ns += now_ns - last_ns;
++            s.wait_ns += wait - last_wait;
+             ++s.n;
+         }
+         if (!in && armed) dump();   // the process may end without running static destructors: write when the window closes
+         armed = in;
+         last_pc = pc;
+         last_tsc = now;
++        last_ns = now_ns;
++        last_wait = wait;
+     }
+     void dump() {
+         if (!path || dumped) return;
+         dumped = true;
+         std::vector<std::pair<std::uint32_t, Slot>> v(slots.begin(), slots.end());
+-        std::uint64_t tt = 0, tn = 0;
+-        for (const auto &e : v) { tt += e.second.ticks; tn += e.second.n; }
++        std::uint64_t tt = 0, tn = 0, tns = 0, twait = 0;
++        for (const auto &e : v) { tt += e.second.ticks; tn += e.second.n; tns += e.second.ns; twait += e.second.wait_ns; }
+         std::FILE *f = std::fopen(path, "w");
+         if (!f) return;
+         std::fprintf(f, "# entry-heat frames %llu..%llu, %zu addresses, %llu entries, %llu ticks\n", static_cast<unsigned long long>(from),
+                      static_cast<unsigned long long>(to), v.size(), static_cast<unsigned long long>(tn), static_cast<unsigned long long>(tt));
+-        for (int pass = 0; pass < 2; ++pass) {
++        std::fprintf(f, "# wall %llu ns, emulation-thread wait %llu ns (%.2f%%; 0 unless PS2_WAIT_STATS=1)\n", static_cast<unsigned long long>(tns),
++                     static_cast<unsigned long long>(twait), tns ? 100.0 * static_cast<double>(twait) / static_cast<double>(tns) : 0.0);
++        for (int pass = 0; pass < 3; ++pass) {
+             const std::size_t k = std::min<std::size_t>(60, v.size());
+             std::partial_sort(v.begin(), v.begin() + k, v.end(), [pass](const auto &a, const auto &b) {
+-                return pass == 0 ? a.second.ticks > b.second.ticks : a.second.n > b.second.n;
++                return pass == 0 ? a.second.ticks > b.second.ticks : pass == 1 ? a.second.n > b.second.n : a.second.wait_ns > b.second.wait_ns;
+             });
+-            std::fprintf(f, "# top %zu by %s: pc ticks%% entries ticks/entry\n", k, pass == 0 ? "time" : "entries");
++            std::fprintf(f, "# top %zu by %s: pc ticks%% entries ticks/entry wall_ms wait_ms wait%%\n", k, pass == 0 ? "time" : pass == 1 ? "entries" : "wait");
+             for (std::size_t i = 0; i < k; ++i)
+-                std::fprintf(f, "%08X %6.2f %llu %llu\n", v[i].first, tt ? 100.0 * static_cast<double>(v[i].second.ticks) / static_cast<double>(tt) : 0.0,
++                std::fprintf(f, "%08X %6.2f %llu %llu %.1f %.1f %.1f\n", v[i].first, tt ? 100.0 * static_cast<double>(v[i].second.ticks) / static_cast<double>(tt) : 0.0,
+                              static_cast<unsigned long long>(v[i].second.n),
+-                             static_cast<unsigned long long>(v[i].second.n ? v[i].second.ticks / v[i].second.n : 0));
++                             static_cast<unsigned long long>(v[i].second.n ? v[i].second.ticks / v[i].second.n : 0), static_cast<double>(v[i].second.ns) / 1e6,
++                             static_cast<double>(v[i].second.wait_ns) / 1e6, v[i].second.ns ? 100.0 * static_cast<double>(v[i].second.wait_ns) / static_cast<double>(v[i].second.ns) : 0.0);
+         }
+         std::fclose(f);
+     }
+--- a/runtime/src/gs/queue.hpp
++++ b/runtime/src/gs/queue.hpp
+@@ -132,6 +132,7 @@
+ // PS2_WAIT_STATS=1: once a second the emulation thread prints, per frame, how long it waited and for what, and the shape of the frame end
+ // (the game's FINISH write to the next frame's first draw). Off unless set; the calls below return at once then.
+ bool wait_stats();
++std::uint64_t emu_wait_ns();   // entry-heat (patch 23): the emulation thread's wait total so far, ns; counts only with PS2_WAIT_STATS=1
+ void note_finish();                                                         // the emulation thread saw a FINISH write
+ void note_window_busy(std::uint64_t ns);                                    // the window thread worked this long on a batch of messages
+ // the emulation thread, at the end of each frame; pictures and refreshes are the game's running totals (kernel pace counters), so the
+--- a/runtime/src/gs/queue.cpp
++++ b/runtime/src/gs/queue.cpp
+@@ -116,6 +116,8 @@
+     return on;
+ }
+ 
++std::uint64_t emu_wait_ns() { return emu_wait_total(); }
++
+ void wait(std::atomic<std::uint32_t> &value, std::uint32_t seen, Wait why) {
+     const std::uint64_t t0 = wait_stats() ? now_ns() : 0;
+ #ifdef __EMSCRIPTEN__

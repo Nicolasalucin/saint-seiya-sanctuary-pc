@@ -1,0 +1,151 @@
+--- a/runtime/src/dispatch.cpp
++++ b/runtime/src/dispatch.cpp
+@@ -7,6 +7,9 @@
+ #include "dispatch_cache.hpp"
+ 
+ #include <algorithm>
++#include <array>
++#include <map>
++#include <mutex>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <deque>
+@@ -44,6 +47,101 @@
+ };
+ EntryTrace g_entry_trace;
+ 
++// Diagnostic (Saint Seiya port, F-0045): with PS2_COUNT_ENTRIES=<hex>[,<hex>...] dispatch() counts the entries at those addresses
++// and the return address (ra) of each. The first address is paired with the GS local->host downloads that start after it
++// (count_download, called from gs.cpp note_transfer): a download right after an entry is "paired", one with no entry before it is
++// "unpaired", and an entry followed by another entry with no download between is "without download". Per frame (frames_run()),
++// the entries of the first address are compared with the 8x8 downloads. Printed every 500 frames and at exit, to stderr.
++struct EntryCount {
++    std::vector<std::uint32_t> pcs;
++    bool on = false;
++    std::mutex m;
++    std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint64_t> ras;   // (pc, ra) -> entries
++    std::vector<std::uint64_t> calls;
++    std::uint64_t pending = 0, without_download = 0;
++    std::map<std::uint32_t, std::array<std::uint64_t, 2>> downloads;   // w << 20 | h << 8 | psm -> {paired, unpaired}
++    std::uint64_t frame = ~0ull, frame_calls = 0, frame_8x8 = 0, frames_equal = 0, frames_differ = 0, last_report = 0;
++    std::uint64_t first_differ = 0, last_differ = 0;
++    EntryCount() {
++        const char *s = std::getenv("PS2_COUNT_ENTRIES");
++        if (!s || !*s) return;
++        std::string list(s);
++        for (std::size_t at = 0; at < list.size();) {
++            const std::size_t end = std::min(list.find(',', at), list.size());
++            if (end > at) pcs.push_back(static_cast<std::uint32_t>(std::stoul(list.substr(at, end - at), nullptr, 16)));
++            at = end + 1;
++        }
++        calls.assign(pcs.size(), 0);
++        on = !pcs.empty();
++    }
++    void roll(std::uint64_t now) {   // with m held
++        if (now == frame) return;
++        if (frame != ~0ull && (frame_calls || frame_8x8)) {
++            if (frame_calls == frame_8x8) {
++                ++frames_equal;
++            } else {
++                if (!frames_differ) first_differ = frame;
++                last_differ = frame;
++                ++frames_differ;
++            }
++        }
++        frame = now;
++        frame_calls = frame_8x8 = 0;
++        if (now >= last_report + 500) {
++            last_report = now;
++            report();
++        }
++    }
++    void report() {   // with m held
++        std::fprintf(stderr, "[count-entries] frame %llu:", static_cast<unsigned long long>(frame));
++        for (std::size_t k = 0; k < pcs.size(); ++k)
++            std::fprintf(stderr, " %08X x%llu", pcs[k], static_cast<unsigned long long>(calls[k]));
++        std::fprintf(stderr, "; without download %llu, pending %llu; frames equal %llu, differ %llu (first %llu, last %llu)\n",
++                     static_cast<unsigned long long>(without_download), static_cast<unsigned long long>(pending),
++                     static_cast<unsigned long long>(frames_equal), static_cast<unsigned long long>(frames_differ),
++                     static_cast<unsigned long long>(first_differ), static_cast<unsigned long long>(last_differ));
++        for (const auto &[key, n] : downloads)
++            std::fprintf(stderr, "[count-entries]   download %ux%u psm %02X: paired %llu, unpaired %llu\n", key >> 20, (key >> 8) & 0xFFFu,
++                         key & 0xFFu, static_cast<unsigned long long>(n[0]), static_cast<unsigned long long>(n[1]));
++        for (const auto &[key, n] : ras)
++            std::fprintf(stderr, "[count-entries]   %08X from ra %08X: %llu\n", key.first, key.second, static_cast<unsigned long long>(n));
++    }
++    void hit(std::uint32_t pc, std::uint32_t ra) {
++        for (std::size_t k = 0; k < pcs.size(); ++k) {
++            if (pcs[k] != pc) continue;
++            std::lock_guard<std::mutex> lock(m);
++            roll(frames_run());
++            ++calls[k];
++            ++ras[{pc, ra}];
++            if (k == 0) {
++                without_download += pending;
++                pending = 1;
++                ++frame_calls;
++            }
++            return;
++        }
++    }
++    void download(std::uint32_t w, std::uint32_t h, std::uint32_t psm) {
++        std::lock_guard<std::mutex> lock(m);
++        roll(frames_run());
++        auto &n = downloads[(w & 0xFFFu) << 20 | (h & 0xFFFu) << 8 | (psm & 0xFFu)];
++        if (pending) {
++            --pending;
++            ++n[0];
++        } else {
++            ++n[1];
++        }
++        if (w == 8 && h == 8) ++frame_8x8;
++    }
++    ~EntryCount() {
++        if (!on) return;
++        std::lock_guard<std::mutex> lock(m);
++        std::fprintf(stderr, "[count-entries] at exit\n");
++        report();
++    }
++};
++EntryCount g_entry_count;
++
+ constexpr std::uint32_t kModuleMagic = 0x32524E53u;
+ // The "xff2" objects of Shadow of the Colossus: same search, the size sits at 0x14
+ constexpr std::uint32_t kXffMagic = 0x32666678u;
+@@ -385,6 +483,7 @@
+     if (pc & kUnwind) return;
+     if (pc == kHandlerReturn || pc == kIdle) return;
+     if (g_entry_trace.path) g_entry_trace.seen[(pc & 0x1FFFFFFu) >> 2] = 1;
++    if (g_entry_count.on) g_entry_count.hit(pc, c.r[31].w[0]);
+     if (g_forced.on && interp_forced(pc)) [[clang::musttail]] return interpret(c, 0u, depth);
+     const UnitInfo *u = unit_for(pc);
+     const std::uint16_t id = u ? u->entries[(pc - u->base) >> 2] : 0;
+@@ -419,6 +518,10 @@
+     [[clang::musttail]] return u->function(c, id, depth);
+ }
+ 
++void count_download(std::uint32_t w, std::uint32_t h, std::uint32_t psm) {
++    if (g_entry_count.on) g_entry_count.download(w, h, psm);
++}
++
+ void call(Cpu &c, std::uint32_t target, std::uint32_t depth) {
+     c.pc = target;
+     if (depth >= kMaxDepth) return;
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -28,6 +28,7 @@
+ #include <vector>
+ 
+ namespace ps2::vu { extern std::uint32_t g_trace_vu1_pc; void trace_dump(const char *path); }
++namespace ps2 { void count_download(std::uint32_t w, std::uint32_t h, std::uint32_t psm); }  // dispatch.cpp, PS2_COUNT_ENTRIES
+ 
+ namespace ps2::gs {
+ 
+@@ -1828,6 +1829,7 @@
+             d.ssax = static_cast<std::uint32_t>(g_shadow.pos & 0x7FFu);
+             d.ssay = static_cast<std::uint32_t>((g_shadow.pos >> 16) & 0x7FFu);
+             d.qwords = (std::uint64_t{d.w} * d.h * bits_per_pixel(d.psm) + 127) / 128;
++            ps2::count_download(d.w, d.h, d.psm);
+         }
+         break;
+     }

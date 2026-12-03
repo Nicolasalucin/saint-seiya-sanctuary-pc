@@ -1,0 +1,112 @@
+--- a/runtime/src/gs/gpu/gs.wgsl
++++ b/runtime/src/gs/gpu/gs.wgsl
+@@ -673,6 +673,52 @@
+     return s;
+ }
+ 
++// Variant A (setup read in two steps): early() reads only these words of a set-up (flags, modes, scissor, zmax); the rest (frame, depth and
++// texture words) is read by load_setup_rest() once a pixel has passed the shape's coverage, the scissor, the scan mask and the depth test.
++fn load_setup_early(at: u32) -> Setup {
++    var s: Setup;
++    s.flags = data[at];
++    s.modes = data[at + 7u];
++    s.scax0 = i32(data[at + 10u] & 0xFFFFu);
++    s.scax1 = i32(data[at + 10u] >> 16u);
++    s.scay0 = i32(data[at + 11u] & 0xFFFFu);
++    s.scay1 = i32(data[at + 11u] >> 16u);
++    s.zmax = data[at + 23u];
++    s.mip = 0u;
++    s.mip_at = 0u;
++    return s;
++}
++
++fn load_setup_rest(s: ptr<function, Setup>, at: u32) {
++    (*s).fbp = data[at + 1u];
++    (*s).fbw = data[at + 2u];
++    (*s).fpsm = data[at + 3u];
++    (*s).fbmsk = data[at + 4u];
++    (*s).zbp = data[at + 5u];
++    (*s).zpsm = data[at + 6u];
++    (*s).aref = data[at + 8u];
++    (*s).fix = data[at + 9u];
++    (*s).tbp = data[at + 12u];
++    (*s).tbw = data[at + 13u];
++    (*s).tpsm = data[at + 14u];
++    (*s).tw = data[at + 15u] & 0xFFu;
++    (*s).th = data[at + 15u] >> 8u;
++    (*s).cpsm = data[at + 16u];
++    (*s).csa = data[at + 17u];
++    (*s).minu = data[at + 18u] & 0xFFFFu;
++    (*s).maxu = data[at + 18u] >> 16u;
++    (*s).minv = data[at + 19u] & 0xFFFFu;
++    (*s).maxv = data[at + 19u] >> 16u;
++    (*s).ta0 = data[at + 20u] & 0xFFu;
++    (*s).ta1 = (data[at + 20u] >> 8u) & 0xFFu;
++    (*s).fogcol = data[at + 21u];
++    (*s).clut = data[at + 22u];
++    (*s).dec = data[at + 24u];
++    (*s).tf = fmt_at(at + 25u);
++    (*s).ff = fmt_at(at + 30u);
++    (*s).zf = fmt_at(at + 35u);
++}
++
+ fn has(s: Setup, f: u32) -> bool {
+     return (s.flags & f) != 0u;
+ }
+@@ -1462,7 +1508,8 @@
+     return w > 0.0 || (w == 0.0 && inclusive != 0u);
+ }
+ 
+-fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
++fn shade_at(p: u32, s_early: Setup, sat: u32, x: i32, y: i32, k: u32, px: f32, py: f32) {
++    var s = s_early;
+     rt_copy = false;
+     // word 1: the kind of shape in the low byte, bit 8 when the texture is an upscaled picture the GS drew (gpu.cpp, kUpscaledSource)
+     let kind = data[p + 1u] & 0xFFu;
+@@ -1554,6 +1601,7 @@
+             if (!early(s, x, y, k, tz)) {
+                 return;
+             }
++            load_setup_rest(&s, sat);
+             // Colour and fog as the first vertex's value plus weighted differences, like the depth: a value that is the same
+             // at all vertices (flat shading) comes out exactly instead of a hair below, which truncation would turn into one
+             // less (raster.cpp, lerp3).
+@@ -1577,6 +1625,7 @@
+             if (!early(s, x, y, k, data[p + 24u])) {
+                 return;
+             }
++            load_setup_rest(&s, sat);
+             let a = vertex_tex(p, 0u);
+             let b = vertex_tex(p, 1u);
+             var du = b.x - a.x;
+@@ -1681,6 +1730,7 @@
+             if (!early(s, x, y, k, lz)) {
+                 return;
+             }
++            load_setup_rest(&s, sat);
+             let c0 = vertex_attr(p, 0u);
+             let c = lerp4(c0, vertex_attr(p, 1u), t);
+             let e0 = vertex_tex(p, 0u);
+@@ -1696,6 +1746,7 @@
+             if (!early(s, x, y, k, data[p + 24u])) {
+                 return;
+             }
++            load_setup_rest(&s, sat);
+             let c = vertex_attr(p, 0u);
+             let t = vertex_tex(p, 0u);
+             at = Attr(c.x, c.y, c.z, c.w, t.x, t.y, t.z, t.w, data[p + 24u]);
+@@ -1788,11 +1839,12 @@
+         // group of threads and come from the cache, while a set-up kept across the loop (with the index it belongs to) cost the Intel compiler
+         // more than the reads (draw program 5 to 6 % faster in the God of War fights).
+         let si = data[p];
+-        var s = load_setup(setups + si * SETUP_WORDS);
++        let sat = setups + si * SETUP_WORDS;
++        var s = load_setup_early(sat);
+         if (HAS_MIP && mips != 0xFFFFFFFFu) {
+             s.mip_at = mips + si * MIP_WORDS;
+             s.mip = data[s.mip_at];
+         }
+-        shade_at(p, s, x, y, k, px, py);
++        shade_at(p, s, sat, x, y, k, px, py);
+     }
+ }

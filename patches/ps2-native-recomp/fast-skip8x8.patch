@@ -1,0 +1,41 @@
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -1801,6 +1801,26 @@
+     return on;
+ }
+ 
++// Fast profile (F-0088, not bit-exact): PS2_FAST_SKIP8X8=1, or PS2_FAST_GFX=1 when PS2_FAST_SKIP8X8 is not set ("0" turns it off), does not
++// read the deferred 8x8 depth rectangle back at all. The game uses one pixel of it, for the lens flare of the sun (F-0045): the rectangle is
++// filled with the depth 1, so that the point counts as visible (the glow grows to full) and the game never waits for the graphics chip or
++// moves the 256 bytes over the bus. Off by default: the bytes the game reads then are the real ones.
++bool skip_on() {
++    static const bool on = [] {
++        const char *e = std::getenv("PS2_FAST_SKIP8X8");
++        const char *m = std::getenv("PS2_FAST_GFX");
++        const bool v = (e && e[0]) ? e[0] == '1' : (m && m[0] == '1');
++        if (v) std::fprintf(stderr, "[gs] FAST profile (not bit-exact): the deferred 8x8 depth read is skipped, the sun's point counts as visible\n");
++        return v;
++    }();
++    return on;
++}
++std::uint64_t g_skipped = 0;
++void fill_visible(std::uint8_t *data, std::size_t bytes) {
++    const std::uint32_t one = 1;
++    for (std::size_t i = 0; i + sizeof one <= bytes; i += sizeof one) std::memcpy(data + i, &one, sizeof one);
++}
++
+ void report() {
+     std::fprintf(stderr, "[defer-8x8] deferred %llu, finished %llu (waited in %llu, %.1f ms), written meanwhile %llu%s, forced %llu, "
+                  "armed but another download %llu, pending %zu, nonblock %s asked %llu (%.1f ms) (frame %llu)\n",
+@@ -1965,6 +1985,11 @@
+     const std::size_t bytes = static_cast<std::size_t>(qwords) * 16;
+     if (armed && armed == data) {
+         trip::touch(data, bytes);
++        if (defer::skip_on()) {   // fast profile: the 8x8 depth read is not made (F-0088)
++            defer::fill_visible(data, bytes);
++            ++defer::g_skipped;
++            return;
++        }
+         defer::post(data, qwords);
+         return;
+     }

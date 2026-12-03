@@ -1,0 +1,194 @@
+diff --git a/runtime/src/iop/spu2.cpp b/runtime/src/iop/spu2.cpp
+--- a/runtime/src/iop/spu2.cpp
++++ b/runtime/src/iop/spu2.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cmath>
+ #include <cstdarg>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -94,6 +95,13 @@
+ Core g_cores[2];
+ bool g_block_end[2][24][2];
+ 
++// PS2_AUDIO_HD=1 (--audio-hd): the sound that goes to the host is mixed a second time in float and limited softly, instead of
++// using the chip's 16-bit sums. The chip itself (voices, envelopes, reverb, the rings in sound memory, ENDX, IRQs) is not touched, so the game
++// sees exactly what it saw; only what reaches the speaker changes. The history sample is the last one of the block before, which Catmull-Rom
++// needs when the position is in the first sample of a block.
++std::int16_t g_hd_prev[2][24];
++std::int16_t &hd_prev(const Voice &v);
++
+ bool *block_end(const Voice &v) {
+     const int c = &v >= g_cores[1].voices ? 1 : 0;
+     return g_block_end[c][&v - g_cores[c].voices];
+@@ -245,6 +253,24 @@
+ 
+ // samples = false reads only the block's header (its flags and where the next block is), for a voice whose envelope has stopped:
+ // its samples are never heard, and a key on decodes the voice afresh.
++std::int16_t &hd_prev(const Voice &v) {
++    const int c = &v >= g_cores[1].voices ? 1 : 0;
++    return g_hd_prev[c][&v - g_cores[c].voices];
++}
++
++// Catmull-Rom between p1 and p2 (t in 0..1), p0 before and p3 after: a smoother curve than the chip's straight line between two samples.
++inline float catmull_rom(float p0, float p1, float p2, float p3, float t) {
++    return 0.5f * (2.0f * p1 + (p2 - p0) * t + (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t * t + (3.0f * (p1 - p2) + p3 - p0) * t * t * t);
++}
++
++// Soft limiter over the 16-bit range: untouched up to 20000, then a tanh knee that never passes 32767 (the chip's sum is cut flat at 32767).
++inline std::int16_t soft_limit(float x) {
++    constexpr float kKnee = 20000.0f, kTop = 32767.0f;
++    const float a = std::fabs(x);
++    const float y = a <= kKnee ? a : kKnee + (kTop - kKnee) * std::tanh((a - kKnee) / (kTop - kKnee));
++    return static_cast<std::int16_t>(std::lrintf(std::copysign(y, x)));
++}
++
+ void decode_block(Voice &v, std::int16_t *out, bool samples = true) {
+     static const int kFilter[5][2] = {{0, 0}, {60, 0}, {115, -52}, {98, -55}, {122, -60}};
+     const std::uint16_t *const ram = g_ram.data();
+@@ -283,6 +309,7 @@
+     v.next = v.ssa;
+     v.s1 = v.s2 = 0;
+     v.position = 0;
++    hd_prev(v) = 0;
+     v.phase = kAttack;
+     v.env = Envelope{};
+     decode_block(v, v.buffer);
+@@ -406,7 +433,7 @@
+ // afterwards in loops of their own, which the compiler turns into vector code: the same products and sums in the same per-sample order
+ // (only additions into separate accumulators, which do not depend on each other), so the mix is bit for bit what it was.
+ template <bool kSweep>
+-void render_voice_batch(Voice &v, std::uint32_t bit, const Routing &route, std::int32_t (*dry)[2], std::int32_t (*wet)[2], std::int16_t *raw, const std::int16_t *noise) {
++void render_voice_batch(Voice &v, std::uint32_t bit, const Routing &route, std::int32_t (*dry)[2], std::int32_t (*wet)[2], std::int16_t *raw, const std::int16_t *noise, float (*hd)[2]) {
+     const std::uint32_t step = std::min<std::uint32_t>(v.pitch, 0x3FFFu);
+     const std::int32_t fixed_l = static_cast<std::int16_t>(v.voll << 1), fixed_r = static_cast<std::int16_t>(v.volr << 1);
+     const bool to_dry_l = route.dry[0] & bit, to_dry_r = route.dry[1] & bit, to_wet_l = route.wet[0] & bit, to_wet_r = route.wet[1] & bit;
+@@ -424,10 +451,19 @@
+         const std::uint32_t index = position >> 12, frac = position & 0xFFFu;
+         const std::int32_t sample = stopped ? 0 : noise ? noise[n] :
+             (v.buffer[index] * static_cast<std::int32_t>(0x1000 - frac) + v.buffer[index + 1] * static_cast<std::int32_t>(frac)) >> 12;
++        // the float sample is taken here, before the position moves on: crossing into the next block shifts the buffer, and `index` no longer fits it after that
++        float hd_sample = 0.0f;
++        if (hd && !stopped)
++            hd_sample = noise ? static_cast<float>(noise[n])
++                              : catmull_rom(static_cast<float>(index ? v.buffer[index - 1] : hd_prev(v)), v.buffer[index], v.buffer[index + 1], v.buffer[index + 2],
++                                            static_cast<float>(frac) * (1.0f / 4096.0f));
+         position += stopped ? step * (kBatch - n) : step;  // a stopped voice moves over the rest of the batch at once
+         while ((position >> 12) >= 28) [[unlikely]] {
+             position -= 28u << 12;
+-            if (!stopped) std::memmove(v.buffer, v.buffer + 28, 28 * sizeof(std::int16_t));
++            if (!stopped) {
++                hd_prev(v) = v.buffer[27];
++                std::memmove(v.buffer, v.buffer + 28, 28 * sizeof(std::int16_t));
++            }
+             if (block_end(v)[0]) {
+                 v.end = true;
+                 if (!stopped && !((g_ram[v.block[0] & kRamMask] >> 8) & 2u)) {
+@@ -451,11 +487,20 @@
+         }
+         step_envelope(phase, env, v.adsr1, rate);
+         const std::int32_t out = sample * env.level >> 15;
++        float hd_o = 0.0f;
++        // the float sample (Catmull-Rom instead of the straight line; noise voices keep the noise) through the envelope and the volumes
++        // without the 16-bit steps; a sweeping volume uses the chip's value of this sample (worked out below, once)
++        if (hd) hd_o = hd_sample * static_cast<float>(env.level) * (1.0f / 32768.0f);
+         if constexpr (kSweep) {
+             if (raw) raw[n] = clamp16(out);
+             // the volume sweeps step once per sample whatever the voice is sent to
+-            const std::int32_t l = out * (v.voll & 0x8000u ? volume(v.voll, v.vol[0]) : fixed_l) >> 15;
+-            const std::int32_t r = out * (v.volr & 0x8000u ? volume(v.volr, v.vol[1]) : fixed_r) >> 15;
++            const std::int32_t vol_l = v.voll & 0x8000u ? volume(v.voll, v.vol[0]) : fixed_l, vol_r = v.volr & 0x8000u ? volume(v.volr, v.vol[1]) : fixed_r;
++            const std::int32_t l = out * vol_l >> 15;
++            const std::int32_t r = out * vol_r >> 15;
++            if (hd) {
++                if (to_dry_l) hd[n][0] += hd_o * static_cast<float>(vol_l) * (1.0f / 32768.0f);
++                if (to_dry_r) hd[n][1] += hd_o * static_cast<float>(vol_r) * (1.0f / 32768.0f);
++            }
+             if (to_dry_l) dry[n][0] += l;
+             if (to_dry_r) dry[n][1] += r;
+             if (to_wet_l) wet[n][0] += l;
+@@ -463,6 +508,10 @@
+         } else {
+             made[n] = out;
+             count = n + 1;
++            if (hd) {
++                if (to_dry_l) hd[n][0] += hd_o * static_cast<float>(fixed_l) * (1.0f / 32768.0f);
++                if (to_dry_r) hd[n][1] += hd_o * static_cast<float>(fixed_r) * (1.0f / 32768.0f);
++            }
+         }
+     }
+     v.position = position;
+@@ -486,10 +535,10 @@
+     }
+ }
+ 
+-void render_voice(Voice &v, unsigned voice, const Routing &route, std::int32_t (*dry)[2], std::int32_t (*wet)[2], std::int16_t *raw, const std::int16_t *noise) {
++void render_voice(Voice &v, unsigned voice, const Routing &route, std::int32_t (*dry)[2], std::int32_t (*wet)[2], std::int16_t *raw, const std::int16_t *noise, float (*hd)[2]) {
+     if (v.key_on) key_on(v);
+-    if ((v.voll | v.volr) & 0x8000u) render_voice_batch<true>(v, 1u << voice, route, dry, wet, raw, noise);
+-    else render_voice_batch<false>(v, 1u << voice, route, dry, wet, raw, noise);
++    if ((v.voll | v.volr) & 0x8000u) render_voice_batch<true>(v, 1u << voice, route, dry, wet, raw, noise, hd);
++    else render_voice_batch<false>(v, 1u << voice, route, dry, wet, raw, noise, hd);
+ }
+ 
+ void feed_input(int core) {
+@@ -718,6 +767,9 @@
+     std::int16_t out[kBatch * 2];
+     std::int32_t sum[2][kBatch][2] = {}, wet[2][kBatch][2] = {}, echo[2][kBatch][2] = {};
+     std::int16_t rings[2][8][kBatch] = {};
++    static const bool hd_on = !os::env("PS2_AUDIO_HD").empty() && os::env("PS2_AUDIO_HD") != "0";
++    float hd_sum[2][kBatch][2] = {};
++    std::int32_t hd_base[2][kBatch][2];
+     static std::int32_t last_echo[2][2] = {};
+     static const bool count = std::getenv("PS2_SPU2_COUNT") != nullptr;
+     static std::uint64_t ticks = 0, active = 0, phases[5] = {};
+@@ -735,8 +787,9 @@
+                 ++phases[v.phase];
+             }
+             render_voice(v, static_cast<unsigned>(i), route, sum[c], wet[c], i == 1 ? rings[c][2] : i == 3 ? rings[c][3] : nullptr,
+-                         (non >> i) & 1u ? noise : nullptr);
++                         (non >> i) & 1u ? noise : nullptr, hd_on ? hd_sum[c] : nullptr);
+         }
++        if (hd_on) std::memcpy(hd_base[c], sum[c], sizeof(hd_base[c]));  // the chip's own sum of the voices; what is added to sum after this is the input and the echo
+         for (unsigned n = 0; n < kBatch; ++n) {
+             rings[c][4][n] = clamp16(sum[c][n][0]);
+             rings[c][5][n] = clamp16(sum[c][n][1]);
+@@ -771,6 +824,25 @@
+         out[n * 2 + 1] = clamp16(mix[1]);
+         peak_out = std::max({peak_out, std::abs(static_cast<std::int32_t>(out[n * 2])), std::abs(static_cast<std::int32_t>(out[n * 2 + 1]))});
+     }
++    std::int16_t hd_out[kBatch * 2];
++    if (hd_on) {
++        static bool said = false;
++        if (!said) {
++            said = true;
++            std::fprintf(stderr, "[audio] HD mix: float32 voices (Catmull-Rom), soft limiter instead of the 16-bit cut (PS2_AUDIO_HD=0 turns it off); the chip's own state is unchanged\n");
++        }
++        for (unsigned n = 0; n < kBatch; ++n) {
++            float mix[2] = {};
++            for (int c = 0; c < 2; ++c)
++                for (int k = 0; k < 2; ++k) {
++                    // the voices in float, plus what the chip added after them (the input stream and the echo, already integers)
++                    const float core = hd_sum[c][n][k] + static_cast<float>(sum[c][n][k] - hd_base[c][n][k]);
++                    mix[k] += core * static_cast<float>(master(g_cores[c].mvol[k])) * (1.0f / 32768.0f);
++                }
++            hd_out[n * 2] = soft_limit(mix[0]);
++            hd_out[n * 2 + 1] = soft_limit(mix[1]);
++        }
++    }
+     note_batch(peak_pre, peak_out);
+     write_rings(0, rings[0]);
+     write_rings(1, rings[1]);
+@@ -780,8 +852,8 @@
+     if (!g_first_tick) g_first_tick = kernel::now();
+     g_last_tick = kernel::now();
+     g_chip_wav.write(out, kBatch);
+-    g_out_wav.write(out, kBatch);
+-    if (g_sink) g_sink(out, kBatch);
++    g_out_wav.write(hd_on ? hd_out : out, kBatch);
++    if (g_sink) g_sink(hd_on ? hd_out : out, kBatch);
+     feed_input(0);
+     feed_input(1);
+     g_next_tick += kBatch * kCyclesPerSample;

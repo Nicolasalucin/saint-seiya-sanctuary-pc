@@ -1,0 +1,35 @@
+Saint Seiya: The Sanctuary — port nativo por recompilación estática
+Copyright (C) 2026 los colaboradores del proyecto (ver docs/CONTRIBUTORS.md)
+
+Este programa es software libre: podés redistribuirlo y/o modificarlo bajo los términos de la
+Licencia Pública General de GNU, versión 3 (GPL-3.0-only), tal como se incluye en el archivo LICENSE.
+
+Este programa se distribuye con la esperanza de que sea útil, pero SIN NINGUNA GARANTÍA.
+
+------------------------------------------------------------------------------
+Este repositorio NO contiene el juego
+------------------------------------------------------------------------------
+"Saint Seiya: The Sanctuary" (PlayStation 2, Dimps / Bandai, 2005; versión europea SLES-53201)
+es propiedad de sus respectivos titulares. Este proyecto no está afiliado a ellos ni respaldado por ellos.
+
+El repositorio no incluye ni incluirá código, ejecutables, módulos IOP, assets, audio, video ni
+capturas del juego. Todo se genera en la máquina del usuario a partir de su propio disco, y los
+archivos extraídos se verifican por sha256 contra config/manifest.sha256 (que contiene solo hashes).
+
+------------------------------------------------------------------------------
+Componentes de terceros (se completa a medida que se incorporan)
+------------------------------------------------------------------------------
+- ps2-native-recomp (exoteric33) — MIT (copyright original Samir Nuri) — base del runtime y del recompilador. https://github.com/exoteric33/ps2-native-recomp
+- PS2Recomp (ran-j) — GPL-3.0 — ideas estudiadas. https://github.com/ran-j/PS2Recomp
+- BT3-Recomp (z3xox) — GPL-3.0 — ideas estudiadas. https://github.com/z3xox/BT3-Recomp
+- gitaroo-man-native (erinxocon) — MIT; usa PS2Recomp (GPL-3.0) — referencia de flujo y de lifter VU1.
+- dbz-bt4-recomp (recomp-code) — GPL-3.0 — referencia de Android, launcher y lockstep.
+- SDL2 — zlib — ventana, mando y audio.
+- Dear ImGui — MIT — launcher.
+- LLVM libc++ y libunwind — Apache-2.0 con excepción LLVM — bibliotecas del launcher (vía llvm-mingw).
+- Ghidra (NSA) — Apache-2.0 — herramienta externa, no se redistribuye.
+- ghidra-emotionengine-reloaded, ghidra-ps2sdk — herramientas externas, no se redistribuyen.
+- PCSX2 — GPL-3.0 — herramienta de referencia externa, no se redistribuye.
+- Texto de la licencia GPL-3.0: copia canónica del repositorio SPDX license-list-data.
+
+Las versiones exactas y las licencias se confirman al incorporar cada componente.

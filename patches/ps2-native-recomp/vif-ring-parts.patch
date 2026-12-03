@@ -1,0 +1,374 @@
+--- a/runtime/src/vif.cpp
++++ b/runtime/src/vif.cpp
+@@ -178,6 +178,7 @@
+     Unit &u;
+     bool vu_thread;
+     bool dry;
++    bool split = false;  // split(unit) for this unit, worked out once (see split() below): dry && PS2_VIF_SPLIT, and only VIF1 is ever dry
+ };
+ 
+ // The last quadwords of a DIRECT's data when they are not in the word stream (transfer_trip): a depth download's bytes still in main
+@@ -232,15 +233,15 @@
+         u.itop = u.itops;
+         u.dbf = !u.dbf;
+         u.tops = u.base + (u.dbf ? u.ofst : 0);
+-        if (!c.dry || split(1)) count_up(g_vu_starts);
++        if (!c.dry || c.split) count_up(g_vu_starts);
+         if (u.ofst != 0 && defer_enabled()) {
+-            if (!c.dry || split(1)) count_up(g_vu_held);
++            if (!c.dry || c.split) count_up(g_vu_held);
+             u.vu_pending = true;
+             u.vu_addr = address;
+             return;
+         }
+         if (c.dry) {
+-            if (split(1)) act_start(address, u.top, u.itop);
++            if (c.split) act_start(address, u.top, u.itop);
+             return;
+         }
+         vu::set_tops(u.top, u.itop);
+@@ -663,6 +664,26 @@
+         tail_bytes = static_cast<std::size_t>(tail->qwc) * 16;
+     }
+     const std::size_t ticket_bytes = st.has_ticket ? sizeof(gs::TripTicket) : 0;
++    // PS2_VIF_POST_PARTS (on by default, =0 turns it off): the message is written into the ring from its pieces (state, ticket, data, tail)
++    // instead of being gathered in `buf` first and copied from there (the gather was a copy of every byte and, when `buf` had to grow, a
++    // zero fill of the new part). The bytes in the ring are the same.
++    static const bool parts_on = [] { const char *e = std::getenv("PS2_VIF_POST_PARTS"); return !(e && e[0] == '0'); }();
++    if (parts_on) {
++        gs::queue::Ring::Part parts[4];
++        int n = 0;
++        parts[n++] = {&st, static_cast<std::uint32_t>(sizeof st)};
++        if (ticket_bytes) parts[n++] = {tail->ticket, static_cast<std::uint32_t>(ticket_bytes)};
++        if (words) parts[n++] = {data, static_cast<std::uint32_t>(words * 4)};
++        if (tail_bytes) parts[n++] = {tail->bytes, static_cast<std::uint32_t>(tail_bytes)};
++        PS2_DIAG({
++            const std::uint32_t o = (cmd >> 24) & 0x7Fu;
++            const int k = o == 0x4A ? 1 : (o == 0x50 || o == 0x51) ? 2 : 0;
++            ++costdiag::g_cnt.act_msgs[k];
++            costdiag::g_cnt.act_bytes[k] += sizeof st + ticket_bytes + words * 4 + tail_bytes;
++        });
++        gs::queue::vu().post_parts(gs::queue::kVif1Act, kActCmd, cmd, parts, n);
++        return;
++    }
+     PS2_DIAG({
+         const std::uint32_t o = (cmd >> 24) & 0x7Fu;
+         const int k = o == 0x4A ? 1 : (o == 0x50 || o == 0x51) ? 2 : 0;
+@@ -685,7 +706,10 @@
+     gs::queue::vu().post(gs::queue::kVif1Act, kActCmd, cmd, buf.data(), static_cast<std::uint32_t>(buf.size()));
+ }
+ 
+-void execute(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c, const Tail *tail = nullptr) {
++constexpr std::uint32_t kNoNeed = 0xFFFFFFFFu;  // execute(): the caller has not worked out data_words()
++
++// `need` is data_words(cmd, u) as run() worked it out before this call (nothing between the two changes the write cycle it reads).
++void execute(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c, const Tail *tail = nullptr, std::uint32_t need = kNoNeed) {
+     Unit &u = c.u;
+     const std::uint32_t op = (cmd >> 24) & 0x7Fu, imm = cmd & 0xFFFFu, num = (cmd >> 16) & 0xFFu;
+     if (unit == 1 && u.vu_pending) {
+@@ -698,8 +722,8 @@
+     u.code = cmd;
+     PS2_DIAG(if (!c.vu_thread && unit == 1) ++costdiag::g_cnt.execs);
+     if (!c.vu_thread) ++g_commands[unit][op];
+-    if (split(unit) && (op == 0x4A || op == 0x50 || op == 0x51 || (op & 0x60u) == 0x60u)) {
+-        std::size_t words = data_words(cmd, u);
++    if (c.split && (op == 0x4A || op == 0x50 || op == 0x51 || (op & 0x60u) == 0x60u)) {
++        std::size_t words = need != kNoNeed ? need : data_words(cmd, u);
+         if (op == 0x50 || op == 0x51) words = static_cast<std::size_t>((imm ? imm : 0x10000u) - (tail ? tail->qwc : 0u)) * 4;
+         act_cmd(cmd, data, words, u, tail);
+     }
+@@ -715,12 +739,12 @@
+     case 0x05: u.mode = imm & 3u; break;
+     case 0x06:
+         gif::set_path3_masked((imm >> 15) & 1u);
+-        if (split(unit)) gs::queue::vu().post(gs::queue::kVif1Act, kActPath3, (imm >> 15) & 1u, nullptr, 0);
++        if (c.split) gs::queue::vu().post(gs::queue::kVif1Act, kActPath3, (imm >> 15) & 1u, nullptr, 0);
+         break;
+     case 0x07: u.mark = imm; u.stat |= kStatMrk; break;
+     case 0x10: case 0x11: case 0x13: break;
+     case 0x14: case 0x15: run_vu(unit, imm * 8u, c); break;
+-    case 0x17: run_vu(unit, c.dry ? (split(unit) ? kActTpc : 0u) : vu::tpc(unit), c); break;
++    case 0x17: run_vu(unit, c.dry ? (c.split ? kActTpc : 0u) : vu::tpc(unit), c); break;
+     case 0x20: u.mask = data[0]; break;
+     case 0x30: std::memcpy(u.row, data, 16); break;
+     case 0x31: std::memcpy(u.col, data, 16); break;
+@@ -782,13 +806,18 @@
+     }
+ }
+ 
+-// `base` is the stream position of words[0], for the history.
+-std::size_t run(int unit, const std::uint32_t *words, std::size_t count, std::uint64_t base) {
++Ctx make_ctx(int unit) {
+     const bool vu_thread = on_vu_thread();
+     const bool side = unit == 1 && vu_thread;  // the vector thread's own copy of VIF1
+-    const Ctx c{side ? g_vu_side : g_units[unit], vu_thread, unit == 1 && gs::queue::vu_active() && !vu_thread};
++    const bool dry = unit == 1 && gs::queue::vu_active() && !vu_thread;
++    return Ctx{side ? g_vu_side : g_units[unit], vu_thread, dry, dry && split_enabled()};
++}
++
++// `base` is the stream position of words[0], for the history.
++std::size_t run(int unit, const std::uint32_t *words, std::size_t count, std::uint64_t base) {
++    const Ctx c = make_ctx(unit);
+     Unit &u = c.u;
+-    History &h = g_hist[side ? 2 : unit];
++    History &h = g_hist[c.vu_thread && unit == 1 ? 2 : unit];
+     std::size_t pos = 0;
+     while (pos < count && !u.stalled) {
+         const std::uint32_t cmd = words[pos];
+@@ -799,7 +828,7 @@
+             break;
+         }
+         h.last[h.head++ & 7u] = {cmd, need, base + pos};
+-        execute(unit, cmd, words + start, c);
++        execute(unit, cmd, words + start, c, nullptr, need);
+         pos = start + need;
+     }
+     return pos;
+@@ -965,7 +994,7 @@
+     if (unit != 1 || on_vu_thread() || !waits_for_direct(g_units[1], qwc)) return false;
+     if (shadow(1) && !split_enabled()) gs::queue::vu().post(gs::queue::kVif1, kTicketWords | qwc, 0, &ticket, sizeof ticket);
+     const Tail tail{data, split(1) ? &ticket : nullptr, qwc};
+-    finish_direct(1, g_units[1], tail, Ctx{g_units[1], false, shadow(1)});
++    finish_direct(1, g_units[1], tail, Ctx{g_units[1], false, shadow(1), split(1)});
+     return true;
+ }
+ 
+--- a/runtime/src/gs/queue.hpp
++++ b/runtime/src/gs/queue.hpp
+@@ -31,6 +31,13 @@
+     std::uint64_t unpublished_bytes() const { return write_ - head_.load(std::memory_order_relaxed); }
+     void poke();  // settle-fast (patch 21): wakes a sleeping consumer without posting anything (any thread)  // everything published is done (a message is popped after its work)
+     void post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes);
++    // post() with the data in pieces: the same message (header, then the pieces one after the other as its data) written at the head
++    // without first gathering the pieces somewhere else. A message that post() would lend or spill goes through post() after a gather.
++    struct Part {
++        const void *data;
++        std::uint32_t bytes;
++    };
++    void post_parts(Type type, std::uint32_t arg0, std::uint32_t arg1, const Part *parts, int count);
+     // A batch on the producer side: posts after hold() are written at once but published together, at flush() (or when kBatchBytes
+     // have gathered, or before the producer waits for space). Only the producer calls these; a ring nobody holds publishes every post.
+     // While holding, a sleeping consumer is woken only once wake_bytes_ (kWakeBytes) have been published since it was found asleep;
+@@ -61,6 +68,7 @@
+ 
+ private:
+     void put(const Header &header, const void *data, std::uint32_t ring_bytes);
++    void put_parts(const Header &header, const Part *parts, int count, std::uint32_t ring_bytes);   // put() with the data in pieces (same logic, kept apart so put() stays as it is)
+     void post_spilled(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes);
+     void publish(bool force = false);
+     void wait_for_space(std::uint64_t until_tail);
+--- a/runtime/src/gs/queue.cpp
++++ b/runtime/src/gs/queue.cpp
+@@ -11,6 +11,7 @@
+ #include <cstdlib>
+ #include <chrono>
+ #include <ctime>
++#include <vector>
+ 
+ #ifdef __EMSCRIPTEN__
+ #include <emscripten.h>
+@@ -220,6 +221,62 @@
+     if (!holding_ || write_ - published_ >= kBatchBytes) publish();
+ }
+ 
++// put() with the data in pieces. The logic is put()'s line for line (room, wrap, header, data, head, publish); only the data copy is a loop.
++// Not marked always_inline: it is called by the emulation thread only, and put() (the vector thread's hot path) is left as it was.
++void Ring::put_parts(const Header &header, const Part *parts, int count, std::uint32_t ring_bytes) {
++    const std::uint64_t need = sizeof(Header) + align16(ring_bytes);
++    std::uint64_t head = write_;
++    const std::uint64_t pos = head & mask_;
++    const std::uint64_t pad = pos + need > capacity_ ? capacity_ - pos : 0;
++    if (head + pad + need - tail_seen_ > capacity_) [[unlikely]] {
++        tail_seen_ = space_end(std::memory_order_acquire);
++        if (head + pad + need - tail_seen_ > capacity_) wait_for_space(head + pad + need - capacity_);
++    }
++    if (pad) {
++        const Header wrap{kWrap, 0, 0, 0};
++        std::memcpy(buffer_.get() + pos, &wrap, sizeof wrap);
++        head += pad;
++    }
++    std::uint8_t *at = buffer_.get() + (head & mask_);
++    std::memcpy(at, &header, sizeof header);
++    at += sizeof header;
++    for (int i = 0; i < count; ++i) {
++        if (!parts[i].bytes) continue;
++        std::memcpy(at, parts[i].data, parts[i].bytes);
++        at += parts[i].bytes;
++    }
++    write_ = head + need;
++    if (!holding_ || write_ - published_ >= kBatchBytes) publish();
++}
++
++void Ring::post_parts(Type type, std::uint32_t arg0, std::uint32_t arg1, const Part *parts, int count) {
++    std::uint32_t bytes = 0;
++    for (int i = 0; i < count; ++i) bytes += parts[i].bytes;
++    if (lender_ || sizeof(Header) + align16(bytes) > spill_above_) [[unlikely]] {   // lent or spilled: what post() does, from one gathered copy
++        std::vector<std::uint8_t> gathered(bytes);
++        std::uint8_t *at = gathered.data();
++        for (int i = 0; i < count; ++i) {
++            if (!parts[i].bytes) continue;
++            std::memcpy(at, parts[i].data, parts[i].bytes);
++            at += parts[i].bytes;
++        }
++        post(type, arg0, arg1, gathered.data(), bytes);
++        return;
++    }
++    put_parts(Header{type, bytes, arg0, arg1}, parts, count, bytes);
++    if (wait_stats() && g_role == Role::Emulation && g_tl.armed && !g_tl.have_first_draw && (type == kGif || type == kVif1 || type == kVif1Write)) {
++        g_tl.first_draw = now_ns();
++        g_tl.w_first_draw = emu_wait_total();
++        g_tl.have_first_draw = true;
++    }
++    if (qs_on()) { QStats &q = g_qs[this == &g_render ? 0 : 1]; q.posts.fetch_add(1, std::memory_order_relaxed); q.bytes.fetch_add(sizeof(Header) + align16(bytes), std::memory_order_relaxed); }
++    if (qmax_on()) [[unlikely]] note_size(this == &g_render ? 0 : 1, type, bytes);
++    PS2_DIAG(if (this != &g_render && g_role == Role::Emulation) {
++        ++costdiag::g_cnt.vu_posts;
++        costdiag::g_cnt.vu_post_bytes += sizeof(Header) + align16(bytes);
++    });
++}
++
+ // A message too big for the ring: its data goes to a heap copy, the ring carries the header (type marked kSpilled, the real size) and the
+ // pointer. Never seen in the games measured; it is here so no size can hang or overwrite the ring.
+ void Ring::post_spilled(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes) {
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -324,6 +324,13 @@
+     if(WIN32)
+         target_link_libraries(ps2queuestresstest PRIVATE synchronization)
+     endif()
++    # Ring::post_parts against Ring::post (same bytes in the ring, wrap, held batches, the heap threshold), no game needed: ninja ps2queuepartstest
++    add_executable(ps2queuepartstest EXCLUDE_FROM_ALL tests/gs_queue_parts.cpp)
++    target_include_directories(ps2queuepartstest PRIVATE runtime/src)
++    target_link_libraries(ps2queuepartstest PRIVATE ps2runtime)
++    if(WIN32)
++        target_link_libraries(ps2queuepartstest PRIVATE synchronization)
++    endif()
+     # the late float clean-up of the compiled VU1 programs against the old one, on every bit pattern and with the processor's
+     # "denormals are zero" bit set (ps2/vu_ops.hpp), no game needed: ninja ps2vucleanuptest
+     add_executable(ps2vucleanuptest EXCLUDE_FROM_ALL tests/test_vu_cleanup.cpp)
+--- /dev/null
++++ b/tests/gs_queue_parts.cpp
+@@ -0,0 +1,123 @@
++// Ring::post_parts (runtime/src/gs/queue.cpp) against Ring::post, no game needed: ninja ps2queuepartstest
++//
++// Two rings of the same size get the same messages, one through post() with the data gathered by the caller, the other through post_parts()
++// with the data in 0 to 5 pieces (some of them empty). After every message both rings must hold the same number of bytes (so the head, the
++// wrap padding and the room used are the same), and every message the consumer reads from the two must be the same: type, size, both
++// arguments and every payload byte. The sizes run from 0 to over a quarter of the ring (the point where a message is spilled to the heap, which
++// post_parts hands to post()), the ring is small so it wraps all the time, messages are sometimes posted in a held batch, and the
++// consumer drains at random so the ring sits at every fill level.
++#include "gs/queue.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++
++using namespace ps2::gs::queue;
++
++namespace {
++
++int g_errors = 0;
++
++void fail(const char *what, std::uint32_t n) {
++    if (++g_errors <= 10) std::fprintf(stderr, "FAIL message %u: %s\n", n, what);
++}
++
++struct Sent {
++    std::uint32_t type, arg0, arg1;
++    std::vector<std::uint8_t> bytes;
++};
++
++// Reads the next message of both rings, compares them with each other and with what was sent, and pops them.
++void drain_one(Ring &a, Ring &b, const Sent &want, std::uint32_t n) {
++    Header ha{}, hb{};
++    const std::uint8_t *pa = nullptr, *pb = nullptr;
++    if (!a.peek(ha, pa) || !b.peek(hb, pb)) {
++        fail("a ring is empty when a message is due", n);
++        return;
++    }
++    if (ha.type != hb.type || ha.bytes != hb.bytes || ha.arg0 != hb.arg0 || ha.arg1 != hb.arg1) fail("headers differ", n);
++    if (ha.type != want.type || ha.bytes != want.bytes.size() || ha.arg0 != want.arg0 || ha.arg1 != want.arg1) fail("header is not what was sent", n);
++    if (ha.bytes && (std::memcmp(pa, pb, ha.bytes) != 0 || std::memcmp(pb, want.bytes.data(), ha.bytes) != 0)) fail("payload bytes differ", n);
++    a.pop(ha);
++    b.pop(hb);
++}
++
++int run(std::size_t capacity, std::uint32_t messages, std::uint32_t seed, bool batches) {
++    Ring a, b;
++    a.start(capacity);
++    b.start(capacity);
++    std::mt19937 rng(seed);
++    std::vector<Sent> pending;
++    std::size_t next_read = 0;
++    bool holding = false;
++    std::uint32_t spilled_like = 0;
++    for (std::uint32_t n = 0; n < messages; ++n) {
++        // sizes: mostly small, some in the thousands, a few over a quarter of the ring (the heap path)
++        const std::uint32_t pick = rng() % 100;
++        std::uint32_t size = pick < 40 ? rng() % 200 : pick < 85 ? rng() % 3000 : pick < 97 ? rng() % (capacity / 4) : (capacity / 4) + rng() % (capacity / 8);
++        if (pick >= 97) ++spilled_like;
++        Sent s{kVif1Act, rng(), rng(), std::vector<std::uint8_t>(size)};
++        for (std::uint32_t i = 0; i < size; ++i) s.bytes[i] = static_cast<std::uint8_t>(n * 131u + i * 7u + (i >> 8) + seed);
++        // cut it into 0 to 5 pieces at random places (a piece may be empty), the last piece takes what is left
++        const int pieces = static_cast<int>(rng() % 6);
++        std::vector<Ring::Part> parts;
++        std::uint32_t at = 0;
++        for (int p = 0; p < pieces; ++p) {
++            const std::uint32_t take = p == pieces - 1 ? size - at : (size - at ? rng() % (size - at + 1) : 0);
++            parts.push_back({s.bytes.data() + at, take});
++            at += take;
++        }
++        if (at != size) parts.push_back({s.bytes.data() + at, size - at});   // 0 pieces: everything in one
++        if (batches && !holding && rng() % 4 == 0) {
++            a.hold();
++            b.hold();
++            holding = true;
++        }
++        a.post(static_cast<Type>(s.type), s.arg0, s.arg1, s.bytes.data(), size);
++        b.post_parts(static_cast<Type>(s.type), s.arg0, s.arg1, parts.data(), static_cast<int>(parts.size()));
++        pending.push_back(std::move(s));
++        // the same room used in both rings, whatever the pieces were (queued = published and not read, unpublished = written behind that)
++        if (a.unpublished_bytes() != b.unpublished_bytes() || a.queued_bytes() != b.queued_bytes()) fail("the two rings hold different amounts", n);
++        // drain at random, and always before the ring could be full (nobody else reads it, so a producer that waited for space would wait for ever)
++        const bool full_soon = a.queued_bytes() + a.unpublished_bytes() > capacity / 3;
++        if (full_soon || rng() % 3 == 0) {
++            if (holding) {   // a held batch is read only once it is published
++                a.flush();
++                b.flush();
++                holding = false;
++            }
++            while (next_read < pending.size() && (a.queued_bytes() > capacity / 3 || rng() % 3 != 0)) {
++                const std::size_t k = next_read++;
++                drain_one(a, b, pending[k], static_cast<std::uint32_t>(k));
++            }
++        }
++    }
++    if (holding) {
++        a.flush();
++        b.flush();
++    }
++    while (next_read < pending.size()) {
++        const std::size_t k = next_read++;
++        drain_one(a, b, pending[k], static_cast<std::uint32_t>(k));
++    }
++    std::printf("capacity %zu seed %u%s: %u messages (%u over the heap threshold), %d errors so far\n", capacity, seed, batches ? " held batches" : "", messages, spilled_like, g_errors);
++    return g_errors;
++}
++
++}  // namespace
++
++int main() {
++    for (std::uint32_t seed = 1; seed <= 6; ++seed) {
++        run(64u << 10, 4000, seed, false);
++        run(64u << 10, 4000, seed + 100, true);
++        run(256u << 10, 2000, seed + 200, seed & 1);
++    }
++    if (g_errors) {
++        std::fprintf(stderr, "queue parts test: %d errors\n", g_errors);
++        return 1;
++    }
++    std::printf("queue parts test: OK\n");
++    return 0;
++}

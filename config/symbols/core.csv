@@ -1,0 +1,5 @@
+address,name,kind,confidence,finding
+0x00102800,RunFnPtrTable,function,alta,F-0012
+0x00101F50,CallFnPtrTable,function,alta,F-0012
+0x004B9530,fnptr_table_4B9530,data,alta,F-0012
+0x004B9610,fnptr_table_4B9530_end,data,alta,F-0012

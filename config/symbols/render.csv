@@ -1,0 +1,6 @@
+address,name,kind,confidence,finding
+0x00344370,Thunk_to_003433B0,function,alta,F-0056
+0x003433B0,maybe_FlareDraw,function,media,F-0056
+0x0031EBF0,Thunk_to_0031E630,function,alta,F-0056
+0x00135B00,maybe_FrameEndWait,function,baja,F-0056
+0x003136F0,maybe_Vif1ChannelReset,function,baja,F-0056

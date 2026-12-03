@@ -1,0 +1,43 @@
+# Entrada para la corrida de exploracion de tools/run/prepare-game.sh (una orden por linea: cuadro:boton[:cuadros]).
+# Lleva el juego del titulo a una pelea (Hyoga contra Hyoga, idioma por defecto), para que el traductor registre tambien los
+# programas de las unidades vectoriales de las peleas. Es la receta que se uso en las mediciones (F-0041).
+300:start
+600:cross:8
+900:cross:8
+1000:up:6
+1060:cross:8
+1200:up:6
+1260:cross:8
+1500:cross:8
+1800:cross:8
+2100:start:12
+2700:right:10
+2900:cross:10
+3150:cross:10
+3400:cross:10
+3650:cross:10
+3870:right:6
+3920:right:6
+4100:cross:6
+4200:right:6
+4260:right:6
+4320:right:6
+4420:cross:6
+4700:down:6
+4850:cross:6
+5100:cross:10
+5350:cross:10
+5600:cross:10
+5850:cross:10
+6100:cross:10
+6350:cross:10
+6600:cross:10
+6850:cross:10
+7100:cross:10
+7350:cross:10
+7600:cross:10
+7850:cross:10
+8100:cross:10
+8350:cross:10
+8600:cross:10
+8850:cross:10

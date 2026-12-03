@@ -1,0 +1,37 @@
+diff --git a/host/main.cpp b/host/main.cpp
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -120,7 +120,7 @@
+                  "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
+                  "              [--save-state frame:file] [--load-state file|newest] [--quick-dir dir] [--widescreen] [--patches file]\n"
+                  "              [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n"
+-                 "              [--mode normal|fast] [--fps native|50|60|120|180|240|unlimited] [--res-scale 1|2|3|4] [--audio-hd] [--fps-counter] [--help]\n");
++                 "              [--mode normal|fast] [--fps native|50|60|120|180|240|unlimited] [--res-scale 1|2|3|4] [--audio-hd] [--fps-counter] [--sharp-upscale] [--dump-textures <folder>] [--load-textures <folder>] [--help]\n");
+     return 2;
+ }
+ 
+@@ -673,6 +673,14 @@
+             ps2::os::set_env("PS2_AUDIO_HD", "1");
+         } else if (a == "--fps-counter") {
+             ps2::os::set_env("PS2_FPS_COUNTER", "1");
++        } else if (a == "--sharp-upscale") {
++            // the sharp look of the window's present pass (Catmull-Rom enlargement + contrast-adaptive sharpening + smooth edges) for this run, over keys.ini
++            ps2::os::set_env("PS2_SHARP_UPSCALE", "1");
++            ps2::os::set_env("PS2_LOOK", "sharp_edges");
++        } else if ((a == "--dump-textures" || a == "--load-textures") && i + 1 < argc) {
++            ps2::os::set_env(a == "--dump-textures" ? "PS2_TEX_DUMP" : "PS2_TEX_OVERRIDES", argv[++i]);
++        } else if (a == "--dump-textures" || a == "--load-textures") {
++            return false;
+         } else if ((a == "--mode" || a == "--fps" || a == "--res-scale") && i + 1 < argc) {
+             const std::string v = argv[++i];
+             if (a == "--res-scale") {
+@@ -974,7 +982,8 @@
+         else if (a == "--rtc" && i + 1 < argc) ps2::g_options.rtc_epoch = std::strtoull(argv[++i], nullptr, 10);
+         else if (a == "--quick-dir" && i + 1 < argc) ps2::g_options.quick_dir = argv[++i];
+         else if ((a == "--mode" || a == "--fps" || a == "--res-scale") && i + 1 < argc) ++i;   // already applied by apply_play_options
+-        else if (a == "--audio-hd" || a == "--fps-counter") {}   // already applied by apply_play_options
++        else if (a == "--audio-hd" || a == "--fps-counter" || a == "--sharp-upscale") {}   // already applied by apply_play_options
++        else if ((a == "--dump-textures" || a == "--load-textures") && i + 1 < argc) ++i;   // idem
+         else return usage();
+     }
+ #ifdef PS2_WINDOW

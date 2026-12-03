@@ -1,0 +1,96 @@
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -5209,6 +5209,7 @@
+     const bool has_mip = shader_text.empty() || shader_text.find("override HAS_MIP") != std::string::npos;
+     const bool has_sharp = shader_text.empty() || shader_text.find("override SHARP") != std::string::npos;
+     const bool has_edges = shader_text.empty() || shader_text.find("override EDGE_CLAMP") != std::string::npos;
++    const bool has_fast = shader_text.empty() || shader_text.find("override FAST_NEAREST") != std::string::npos;
+     const bool has_strips = shader_text.empty() || shader_text.find("override STRIPS") != std::string::npos;
+     const bool has_split = shader_text.empty() || shader_text.find("override SPLIT") != std::string::npos;
+     if (g_split && !has_split) {  // a shader from a file without SPLIT: whole tiles
+@@ -5226,6 +5227,14 @@
+     const int scale = static_cast<int>(g_scale), tile = g_tile;
+     const std::uint32_t sharp = g_sharp_2d;
+     const bool edges = g_scale_edges;
++    // F-0086, fast profile (not bit-exact): PS2_FAST_GFX=1 turns on lvl0 + nowrap + nearest; PS2_FAST_LVL0 / PS2_FAST_NOWRAP (0 or 1) and PS2_FAST_NEAREST
++    // (0 off, 1 the texel under the sample point, 2 the first bilinear tap) override each piece on its own
++    const bool fast_master = os::env("PS2_FAST_GFX") == "1";
++    const auto fast_flag = [&](const char *name) { const std::string e = os::env(name); return e.empty() ? fast_master : e != "0"; };
++    const bool fast_lvl0 = fast_flag("PS2_FAST_LVL0"), fast_nowrap = fast_flag("PS2_FAST_NOWRAP");
++    const double fast_nearest = [&] { const std::string e = os::env("PS2_FAST_NEAREST"); return e.empty() ? (fast_master ? 1.0 : 0.0) : static_cast<double>(std::atoi(e.c_str())); }();
++    if (has_fast && (fast_lvl0 || fast_nowrap || fast_nearest != 0.0))
++        std::fprintf(stderr, "[gpu] FAST profile (not bit-exact): lvl0 %d, nowrap %d, nearest %d\n", fast_lvl0 ? 1 : 0, fast_nowrap ? 1 : 0, static_cast<int>(fast_nearest));
+     // `mip`: the draw program that reads mipmap levels (HAS_MIP in gs.wgsl); without it the program is the plain one. `strips`: the draw program for
+     // lists per strip (STRIPS in gs.wgsl, PS2_GPU_STRIPS)
+     auto make_pipeline = [=](int entry, bool mip, bool strips = false) {
+@@ -5234,7 +5243,7 @@
+         cd.compute.module = module;
+         cd.compute.entryPoint = view(kEntryPoints[entry]);
+         // a shader loaded with PS2_GS_SHADER may lack the later constants; each is listed only when the shader declares it
+-        WGPUConstantEntry constants[9];
++        WGPUConstantEntry constants[12];
+         std::size_t count = 0;
+         const auto set = [&](bool declared, const char *key, double value) {
+             if (!declared) return;
+@@ -5249,6 +5258,9 @@
+         set(has_sharp, "SHARP", static_cast<double>(sharp));
+         set(has_edges, "EDGE_CLAMP", edges ? 1.0 : 0.0);
+         set(has_mip, "HAS_MIP", mip ? 1.0 : 0.0);
++        set(has_fast, "FAST_LVL0", fast_lvl0 ? 1.0 : 0.0);
++        set(has_fast, "FAST_NOWRAP", fast_nowrap ? 1.0 : 0.0);
++        set(has_fast, "FAST_NEAREST", fast_nearest);
+         set(has_strips, "STRIPS", strips && !g_split ? 1.0 : 0.0);  // (the plain programs get false and TILE rows)
+         set(has_split, "SPLIT", strips && g_split ? 1.0 : 0.0);       // the strip programs of split tiles (PS2_GPU_STRIPS=2)
+         set(has_strips, "ROWS", strips ? 2.0 : static_cast<double>(tile));
+--- a/runtime/src/gs/gpu/gs.wgsl
++++ b/runtime/src/gs/gpu/gs.wgsl
+@@ -30,6 +30,13 @@
+ // HAS_MIP = true (built in the background, used by the batches that carry a mipmap table). With false every use below folds away.
+ override HAS_MIP: bool = false;
+ 
++// F-0086, fast profile (PS2_FAST_GFX, off by default; NOT bit-exact, the picture changes): FAST_LVL0 reads only mip level 0, FAST_NOWRAP wraps every
++// coordinate as REPEAT would (clamp textures repeat instead), FAST_NEAREST swaps the four-tap bilinear read of sample() for one texel: 1 = the texel under the
++// sample point, 2 = the first of the four taps (half a texel up and to the left of it). Set by gpu.cpp from PS2_FAST_*.
++override FAST_LVL0: bool = false;
++override FAST_NOWRAP: bool = false;
++override FAST_NEAREST: u32 = 0u;
++
+ // Where a*b+c is fused into one rounding differs between shader compilers: FXC and the graphics drivers fuse their own way and
+ // Microsoft's DXC another, which moved a colour or a texel position by the last bit on a few pixels (docs/speed.md, section DXC).
+ // With EXPLICIT_FMA the sums below are written as fma() in the order the other compilers' pictures show (checked by the memory
+@@ -745,6 +752,9 @@
+ }
+ 
+ fn wrap_coord(v: i32, size: i32, m: u32, mn: u32, mx: u32) -> i32 {
++    if (FAST_NOWRAP) {
++        return v & (size - 1);
++    }
+     switch m {
+         case 0u {
+             return v & (size - 1);
+@@ -995,6 +1005,12 @@
+     if (!has(s, F_BILINEAR)) {
+         return fetch(s, i32(floor(uin)), i32(floor(vin)), k);
+     }
++    if (FAST_NEAREST == 1u) {
++        return fetch(s, i32(floor(uin)), i32(floor(vin)), k);
++    }
++    if (FAST_NEAREST == 2u) {
++        return fetch(s, i32(floor(uin - 0.5)), i32(floor(vin - 0.5)), k);
++    }
+     if (SCALE > 1u && upscaled_source) {
+         return sample_upscaled(s, uin, vin);
+     }
+@@ -1287,10 +1303,10 @@
+                 base.flags = base.flags & ~F_BILINEAR;
+             }
+         }
+-        let levels = select(1u, 2u, p.frac > 0.0);
++        let levels = select(1u, 2u, p.frac > 0.0 && !FAST_LVL0);
+         var t = 0u;
+         for (var i = 0u; i < levels; i = i + 1u) {
+-            let n = p.level + i;
++            let n = select(p.level + i, 0u, FAST_LVL0);
+             var l = base;
+             var lu = u;
+             var lv = v;

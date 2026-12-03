@@ -1,0 +1,158 @@
+--- a/runtime/src/gs/queue.hpp
++++ b/runtime/src/gs/queue.hpp
+@@ -118,7 +118,9 @@
+ void post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes);
+ 
+ // What a thread waits for, for PS2_WAIT_STATS=1. Other is the wait for the vector-unit thread's fence (system.cpp).
+-enum class Wait : unsigned { Other, Present, Download, State, RingFull, Count };
++// Download is a plain download; FetchBehind/FetchReached are a depth trip's bytes asked for before/after the drawing thread reached it
++// (PS2_WAIT_STATS splits the download wait by them); Freed is waiting for another thread that makes a trip right.
++enum class Wait : unsigned { Other, Present, Download, State, RingFull, FetchBehind, FetchReached, Freed, Count };
+ 
+ void wait(std::atomic<std::uint32_t> &value, std::uint32_t seen, Wait why = Wait::Other);
+ void notify(std::atomic<std::uint32_t> &value);
+--- a/runtime/src/gs/queue.cpp
++++ b/runtime/src/gs/queue.cpp
+@@ -525,6 +525,9 @@
+     t.seen_window = window;
+     double emu_total = 0, vu_total = 0;
+     for (int k = 0; k < kWaitKinds; ++k) emu_total += per[0][k], vu_total += per[1][k];
++    // the download figure of the line below stays the sum of every download wait; the split line after it tells them apart
++    const double plain_ms = per[0][2], plain_n = count[0][2];
++    for (int k : {5, 6, 7}) per[0][2] += per[0][k], count[0][2] += count[0][k];
+     // The game's own picture rate this second: refreshes in which the shown buffer changed. Fewer pictures than refreshes while the frame
+     // rate holds means the game itself drops pictures; a low frame rate means the PC falls behind. A game that copies every picture into
+     // one shown buffer never changes it (pictures stays 0 for the whole run): no count then.
+@@ -539,6 +542,8 @@
+         "vu thread ring-full wait %.2f ms/frame; window thread busy %.0f %%; pictures in flight at frame end %.2f\n",
+         frame, f / seconds, game, t.frame_ms / f, emu_total, per[0][1], count[0][1], per[0][2], count[0][2], per[0][0], count[0][0], per[0][3], per[0][4], per[1][4], window_busy, t.in_flight / f);
+     (void)vu_total;
++    std::fprintf(stderr, "[wait-stats]   download split (ms/frame in waits/frame): plain %.2f in %.2f, trip fetch before the drawing thread reached it %.2f in %.2f, after %.2f in %.2f, another thread making it right %.2f in %.2f\n",
++                 plain_ms, plain_n, per[0][5], count[0][5], per[0][6], count[0][6], per[0][7], count[0][7]);
+     const double cpu = hitch::thread_cpu_ms() - t.cpu_start;   // what the emulation thread really computed (its own CPU clock)
+     const double cpu_f = cpu / f, unexplained = t.frame_ms / f - cpu_f - emu_total;
+     t.cpu_start += cpu;
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -1233,11 +1233,21 @@
+     std::vector<std::uint8_t> real;
+     std::atomic<std::uint32_t> wanted{0}, ready{0};
+     std::atomic<std::uint32_t> reached{0};  // the id of the last download the drawing thread got to (PS2_TRIP_STEP diagnostics)
++    std::atomic<std::uint64_t> wanted_at{0}, served_at{0};  // PS2_WAIT_STATS only: when a fetch asked and when it was served (steady clock, ns)
+ };
+ Slot g_slots[kSlots];
+ std::atomic<std::uint32_t> g_wants{0};
+ std::uint32_t g_served = 0;
+ 
++// PS2_WAIT_STATS=1: how long the drawing thread takes to answer a fetch, by the message it was working on when the fetch came
++// (kNoMessage: between two calls of render_pending), and how long decode takes. Drawing thread only.
++constexpr std::uint32_t kNoMessage = 31, kBetween = 30;
++std::atomic<std::uint32_t> g_cur_message{kNoMessage};
++// the fetching side: per message the drawing thread was in when the fetch asked, fetches, ask to serve, serve to the fetcher awake
++std::atomic<std::uint64_t> g_fetch_n[32], g_fetch_to_serve[32], g_fetch_to_wake[32], g_fetch_ready_already{0}, g_fetches{0};
++std::uint64_t g_serve_lat[32] = {}, g_serve_n[32] = {}, g_serve_max[32] = {}, g_decode_ns = 0, g_serves = 0;
++std::uint64_t steady_ns() { return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
++
+ // The emulation side: downloads whose bytes are not in main memory yet. A slot is free, armed (its bytes still missing, the pages
+ // guarded) or being made right by one thread (resolve). Only the emulation thread arms; any thread that touches the pages makes them
+ // right. The state changes under g_mutex, but nobody ever waits while holding it (issue #122: the emulation thread waited for the
+@@ -1320,7 +1330,24 @@
+     Slot &s = g_slots[k];
+     const std::uint32_t want = s.wanted.load(std::memory_order_acquire);
+     if (!want || want != s.id || s.ready.load(std::memory_order_acquire) == want || !(s.saved || s.have_real)) return;
++    const std::uint64_t t0 = queue::wait_stats() ? steady_ns() : 0;
+     if (!s.have_real) decode(k);
++    if (t0) {
++        const std::uint64_t t1 = steady_ns(), asked = s.wanted_at.load(std::memory_order_acquire), lat = asked && asked < t0 ? t0 - asked : 0;
++        s.served_at.store(t1, std::memory_order_release);
++        const std::uint32_t m = g_cur_message.load(std::memory_order_relaxed) & 31u;
++        g_serve_lat[m] += lat, ++g_serve_n[m], g_serve_max[m] = std::max(g_serve_max[m], lat);
++        g_decode_ns += t1 - t0;
++        if (++g_serves % 500 == 0) {
++            char line[1024];
++            int at = std::snprintf(line, sizeof line, "[trip-serve] %llu served; decode %.3f ms each; from the ask to the serve, by the message in work (type: n, mean ms, max ms):",
++                                   static_cast<unsigned long long>(g_serves), g_decode_ns / 1e6 / static_cast<double>(g_serves));
++            for (std::uint32_t t = 0; t < 32 && at < static_cast<int>(sizeof line) - 64; ++t)
++                if (g_serve_n[t]) at += std::snprintf(line + at, sizeof line - at, " %u: %llu, %.3f, %.3f;", t, static_cast<unsigned long long>(g_serve_n[t]),
++                                                      g_serve_lat[t] / 1e6 / static_cast<double>(g_serve_n[t]), g_serve_max[t] / 1e6);
++            std::fprintf(stderr, "%s\n", line);
++        }
++    }
+     s.ready.store(want, std::memory_order_release);
+     queue::notify(s.ready);
+ }
+@@ -1368,10 +1395,38 @@
+         return {};
+     }
+     if (queue::role() == queue::Role::Vu) queue::outbox().flush();  // its held batch may hold the download
++    const std::uint64_t asked = queue::wait_stats() ? steady_ns() : 0;
++    const std::uint32_t in_work = g_cur_message.load(std::memory_order_relaxed) & 31u;
++    if (asked) s.wanted_at.store(asked, std::memory_order_release);
++    if (asked && s.ready.load(std::memory_order_acquire) == id) g_fetch_ready_already.fetch_add(1);
+     s.wanted.store(id, std::memory_order_release);
+     g_wants.fetch_add(1, std::memory_order_acq_rel);
+     queue::render().wake();
+-    for (std::uint32_t r = s.ready.load(std::memory_order_acquire); r != id; r = s.ready.load(std::memory_order_acquire)) queue::wait(s.ready, r, queue::Wait::Download);
++    struct FetchNote {   // PS2_WAIT_STATS only
++        std::uint64_t asked;
++        std::uint32_t in_work;
++        Slot &s;
++        ~FetchNote() {
++            if (!asked) return;
++            const std::uint64_t woke = steady_ns(), served = s.served_at.load(std::memory_order_acquire);
++            const bool ok = served >= asked && served <= woke;
++            g_fetch_n[in_work].fetch_add(1);
++            g_fetch_to_serve[in_work].fetch_add(ok ? served - asked : woke - asked);
++            g_fetch_to_wake[in_work].fetch_add(ok ? woke - served : 0);
++            if (g_fetches.fetch_add(1) % 500 == 499) {
++                char line[1200];
++                int at = std::snprintf(line, sizeof line, "[trip-fetch] %llu fetches (%llu ready when asked); by the message the drawing thread was in when asked (type: n, ask to serve ms, serve to awake ms):",
++                                       static_cast<unsigned long long>(g_fetches.load()), static_cast<unsigned long long>(g_fetch_ready_already.load()));
++                for (std::uint32_t t = 0; t < 32 && at < static_cast<int>(sizeof line) - 64; ++t)
++                    if (const std::uint64_t n = g_fetch_n[t].load())
++                        at += std::snprintf(line + at, sizeof line - at, " %u: %llu, %.3f, %.3f;", t, static_cast<unsigned long long>(n),
++                                            g_fetch_to_serve[t].load() / 1e6 / static_cast<double>(n), g_fetch_to_wake[t].load() / 1e6 / static_cast<double>(n));
++                std::fprintf(stderr, "%s\n", line);
++            }
++        }
++    } fetch_note{asked, in_work, s};
++    const queue::Wait why = s.reached.load(std::memory_order_acquire) == id ? queue::Wait::FetchReached : queue::Wait::FetchBehind;  // PS2_WAIT_STATS only
++    for (std::uint32_t r = s.ready.load(std::memory_order_acquire); r != id; r = s.ready.load(std::memory_order_acquire)) queue::wait(s.ready, r, why);
+     return s.real;
+ }
+ 
+@@ -1434,7 +1489,7 @@
+         if (theirs != kSlots) {
+             if (queue::role() == queue::Role::Vu) queue::outbox().flush();  // its held batch may hold the download the other thread waits for
+             Armed &a = g_armed[theirs];
+-            for (std::uint32_t f = a.freed.load(); f == seen; f = a.freed.load()) queue::wait(a.freed, f, queue::Wait::Download);
++            for (std::uint32_t f = a.freed.load(); f == seen; f = a.freed.load()) queue::wait(a.freed, f, queue::Wait::Freed);
+         }
+         report();
+     }
+@@ -2123,9 +2178,15 @@
+     static std::uint32_t messages[16] = {}, last_frame = 0;
+     static double cpu_at_start = 0;
+     const bool hitch_on = hitch::on();
++#ifdef PS2_GPU
++    trip::g_cur_message.store(trip::kNoMessage, std::memory_order_relaxed);
++#endif
+     trip::serve_all();
+     for (std::uint32_t n = 1; queue::render().peek(h, payload); ++n) {
+         trip::serve_all();  // a thread that touched a depth download's memory waits for its bytes
++#ifdef PS2_GPU
++        trip::g_cur_message.store(h.type, std::memory_order_relaxed);
++#endif
+         if (!(n & 7u) && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > budget_ms) return Rendered::busy;
+         bool presented = false;
+         hitch::Clock::time_point step_start{};
+@@ -2227,6 +2288,9 @@
+             return Rendered::presented;
+         }
+     }
++#ifdef PS2_GPU
++    trip::g_cur_message.store(trip::kBetween, std::memory_order_relaxed);  // PS2_WAIT_STATS only: nothing to draw, the thread goes to sleep
++#endif
+     return Rendered::idle;
+ }
+ 

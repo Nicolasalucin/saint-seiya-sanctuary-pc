@@ -1,0 +1,69 @@
+--- a/runtime/src/gs/gpu/gpu.cpp	2026-11-30 01:38:57.782258300 -0300
++++ b/runtime/src/gs/gpu/gpu.cpp	2026-11-30 01:38:57.829383000 -0300
+@@ -908,6 +908,21 @@
+ std::unordered_map<std::uint64_t, std::uint32_t> g_cache_seen;
+ std::uint32_t g_cache_head = 0;
+ std::uint64_t g_serial = 1;
++namespace submit_early {  // patch 19 (submit-early): PS2_GPU_SUBMIT_EVERY=N sends the queue to the GPU every N draws
++std::uint32_t g_since = 0;
++std::uint64_t g_submits = 0, g_early = 0, g_draws = 0;
++std::uint32_t every() {
++    static const std::uint32_t n = [] {
++        const char *e = std::getenv("PS2_GPU_SUBMIT_EVERY");
++        return e ? static_cast<std::uint32_t>(std::strtoul(e, nullptr, 10)) : 0u;
++    }();
++    return n;
++}
++bool stats() {
++    static const bool on = [] { const char *e = std::getenv("PS2_GPU_SUBMIT_STATS"); return e && e[0] == '1'; }();
++    return on;
++}
++}  // namespace submit_early
+ std::uint64_t g_cache_uids = 0, g_cache_uid = 0;  // entries made so far; the uid of the entry the last cache_find / cache_insert gave
+ 
+ std::uint64_t content_key(const std::uint8_t *p, std::size_t n) {
+@@ -3587,6 +3602,7 @@
+     g_commands.clear();
+     g_command_info.clear();
+     ++g_serial;
++    submit_early::g_since = 0, ++submit_early::g_submits;
+     g_param_records.clear();
+     g_arena.clear();
+     g_shapes.restart();
+@@ -3803,6 +3819,7 @@
+     g_commands.clear();
+     g_command_info.clear();
+     ++g_serial;
++    submit_early::g_since = 0, ++submit_early::g_submits;
+     g_param_records.clear();
+     g_arena.clear();
+     g_shapes.restart();
+@@ -5132,6 +5149,13 @@
+ }
+ 
+ void draw(const State &st, const Vertex *v, int count) {
++    ++submit_early::g_draws;
++    if (const std::uint32_t every = submit_early::every(); every && ++submit_early::g_since > every) {
++        ++submit_early::g_early;
++        flush_all();
++        submit();  // resets g_since to 0
++        submit_early::g_since = 1;
++    }
+     if (g_image.active && !g_image.pending.empty()) flush_image();
+     std::uint64_t attr = st.prim;
+     if (!(st.prmodecont & 1u)) attr = (st.prim & 7u) | (st.prmode & ~7ull);
+@@ -5540,6 +5564,14 @@
+     flush_all();
+     submit();
+     wt::frame();
++    if (submit_early::stats() && frame_count() % 500 == 0) {
++        static std::uint64_t last_frame = 0, last_draws = 0, last_submits = 0, last_early = 0;
++        const std::uint64_t f = frame_count(), frames = f > last_frame ? f - last_frame : 1;
++        std::fprintf(stderr, "[submit-early] every %u: %.1f draws, %.2f submits, %.2f early per frame (frame %llu)\n", submit_early::every(),
++                     double(submit_early::g_draws - last_draws) / frames, double(submit_early::g_submits - last_submits) / frames,
++                     double(submit_early::g_early - last_early) / frames, static_cast<unsigned long long>(f));
++        last_frame = f, last_draws = submit_early::g_draws, last_submits = submit_early::g_submits, last_early = submit_early::g_early;
++    }
+     if (stat::g_on) stat::frame_end();
+     dec_stat_frame();
+     poll_tex_overrides_frame();

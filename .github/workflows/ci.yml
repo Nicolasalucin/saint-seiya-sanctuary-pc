@@ -1,0 +1,34 @@
+# CI de PC (Windows x86-64): compila el launcher y corre ctest + las pruebas de Python.
+# No usa datos del juego: nada de ISO ni ELF. Las pruebas que necesitan el juego se corren a mano (ver docs/HANDOFF.md).
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-python
+      - name: Dear ImGui (version fija, SHA-256 comprobado)
+        run: python tools/launcher/fetch_imgui.py
+      - name: Configurar
+        run: cmake -S launcher -B build/launcher -G Ninja -DCMAKE_BUILD_TYPE=Release -DLAUNCHER_PYTHON=python -DLAUNCHER_REQUIRE_SDL=ON
+      - name: Compilar
+        run: cmake --build build/launcher
+      - name: ctest
+        run: ctest --test-dir build/launcher --output-on-failure
+      - name: Pruebas de Python
+        run: python -m unittest discover -s tests -p "test_*.py"

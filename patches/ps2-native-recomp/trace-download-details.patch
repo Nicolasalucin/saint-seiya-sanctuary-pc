@@ -1,0 +1,187 @@
+diff --git a/runtime/src/gs/gpu/gpu.cpp b/runtime/src/gs/gpu/gpu.cpp
+index 3c7ca09..565c3cd 100644
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -3822,7 +3822,30 @@ bool log_slow_readback(double ms) {
+     return slow_reads <= 20 || slow_reads % 100 == 0;
+ }
+ 
+-void read_back(WGPUBuffer source, std::uint64_t bytes, void *out, std::uint64_t offset = 0) {
++// PS2_READBACK_LOG: every read counted (not only the slow ones), by call site and size; the running totals are printed the first time a
++// read comes after each 1000 frames ("[readback-total] frame F line L bytes B: reads N, slow(>10ms) S, wait X ms")
++struct ReadbackTotal { int line; std::uint64_t bytes, reads, slow; double ms; };
++std::mutex g_readback_mutex;
++std::vector<ReadbackTotal> g_readback_totals;
++std::uint64_t g_readback_report = 0;
++
++void count_readback(int line, std::uint64_t bytes, double ms) {
++    std::lock_guard lock(g_readback_mutex);
++    auto it = std::find_if(g_readback_totals.begin(), g_readback_totals.end(), [&](const ReadbackTotal &t) { return t.line == line && t.bytes == bytes; });
++    if (it == g_readback_totals.end()) it = g_readback_totals.insert(g_readback_totals.end(), ReadbackTotal{line, bytes, 0, 0, 0.0});
++    ++it->reads;
++    if (ms >= 10.0) ++it->slow;
++    it->ms += ms;
++    const std::uint64_t f = frame_count();
++    if (f / 1000 > g_readback_report) {
++        g_readback_report = f / 1000;
++        for (const ReadbackTotal &t : g_readback_totals)
++            std::fprintf(stderr, "[readback-total] frame %llu line %d bytes %llu: reads %llu, slow(>10ms) %llu, wait %.1f ms\n", static_cast<unsigned long long>(f), t.line,
++                         static_cast<unsigned long long>(t.bytes), static_cast<unsigned long long>(t.reads), static_cast<unsigned long long>(t.slow), t.ms);
++    }
++}
++
++void read_back(WGPUBuffer source, std::uint64_t bytes, void *out, std::uint64_t offset = 0, int caller_line = __builtin_LINE()) {
+     post::drain();
+     const bool diagnose = readback_log_enabled();
+     const auto started = diagnose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+@@ -3848,8 +3871,9 @@ void read_back(WGPUBuffer source, std::uint64_t bytes, void *out, std::uint64_t
+     const void *mapped = wgpuBufferGetConstMappedRange(g_readback, 0, bytes);
+     if (mapped) std::memcpy(out, mapped, bytes);
+     wgpuBufferUnmap(g_readback);
+-    if (diagnose && log_slow_readback(std::chrono::duration<double, std::milli>(ready - started).count())) std::fprintf(stderr, "[readback] sync frame %llu bytes %llu: encode/submit %.3f ms, map-wait %.3f ms, copy %.3f ms\n",
+-        static_cast<unsigned long long>(frame_count()), static_cast<unsigned long long>(bytes),
++    if (diagnose) count_readback(caller_line, bytes, std::chrono::duration<double, std::milli>(ready - started).count());
++    if (diagnose && log_slow_readback(std::chrono::duration<double, std::milli>(ready - started).count())) std::fprintf(stderr, "[readback] sync frame %llu bytes %llu caller-line %d offset %llu: encode/submit %.3f ms, map-wait %.3f ms, copy %.3f ms\n",
++        static_cast<unsigned long long>(frame_count()), static_cast<unsigned long long>(bytes), caller_line, static_cast<unsigned long long>(offset),
+         std::chrono::duration<double, std::milli>(submitted - started).count(),
+         std::chrono::duration<double, std::milli>(ready - submitted).count(),
+         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ready).count());
+@@ -5617,6 +5641,7 @@ bool finish_download(std::uint32_t serial) {
+     const auto started = diagnose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+     wt::Scope s(wt::kWait);
+     while (g_pending.busy && !g_pending.ready) pump();
++    if (diagnose) count_readback(-1, g_pending.bytes, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());  // line -1: finish_download (async)
+     if (diagnose && log_slow_readback(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count())) std::fprintf(stderr, "[readback] async frame %llu serial %u bytes %u: wait %.3f ms\n",
+         static_cast<unsigned long long>(frame_count()), serial, g_pending.bytes,
+         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+diff --git a/runtime/src/gs/gs.cpp b/runtime/src/gs/gs.cpp
+index 9af32db..159979d 100644
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -239,7 +239,11 @@ struct CachedDownload {
+ // A cached download stands in for a fresh one only while the game reads the same rectangle every frame or so (the case the cache is
+ // for: the answer is then one frame old). A read of a rectangle last asked for longer ago than this waits for the real contents:
+ // Urban Reign reads its pause background once per pause, and the cache gave it the picture of the pause before.
+-constexpr std::uint64_t kCacheFrames = 2;
++// PS2_CACHE_FRAMES=<n> (experiment) changes the 2: how many frames old a cached rectangle may be and still stand in for a fresh read
++const std::uint64_t kCacheFrames = [] {
++    const char *e = std::getenv("PS2_CACHE_FRAMES");
++    return e && *e ? static_cast<std::uint64_t>(std::strtoull(e, nullptr, 10)) : std::uint64_t{2};
++}();
+ 
+ std::mutex g_cache_mutex;
+ std::vector<CachedDownload> g_download_cache;
+@@ -253,6 +257,7 @@ struct ShadowDownload {
+     std::uint32_t w = 0, h = 0, psm = 0;
+     std::uint64_t qwords = 0;  // the rectangle's size, a last part-filled quadword counted
+     std::uint32_t reads = 0;   // read_image calls since (PS2_TRACE_DOWNLOADS)
++    std::uint32_t sbp = 0, sbw = 0, ssax = 0, ssay = 0;  // BITBLTBUF source base/width and TRXPOS source corner (PS2_TRACE_DOWNLOADS)
+ };
+ ShadowDownload g_shadow_download{};
+ 
+@@ -1538,17 +1543,54 @@ void read_image(std::uint8_t *data, std::uint32_t qwords) {
+     // the ceiling go missing while the camera moves).
+     const std::uint32_t spsm = static_cast<std::uint32_t>(key.buf >> 24) & 0x3Fu;
+     const bool depth = spsm == PSMZ32 || spsm == PSMZ24 || spsm == PSMZ16 || spsm == PSMZ16S;
++    // PS2_CACHE_CHECK=1 (experiment): a cache hit also waits for the real contents and counts how often the cached answer the game
++    // gets differs from them; the game still gets the cached one and the cache is refreshed with the real one, as the async refresh does
++    static const bool cache_check = [] { const char *e = std::getenv("PS2_CACHE_CHECK"); return e && e[0] == '1'; }();
++    std::vector<std::uint8_t> checked;
++    std::uint64_t checked_age = 0;
+     if (!depth) {
+         std::lock_guard lock(g_cache_mutex);
+         const auto it = std::find_if(g_download_cache.begin(), g_download_cache.end(), [&](const CachedDownload &c) { return c.key == key; });
+         if (it != g_download_cache.end() && it->data.size() == bytes && frames_run() - it->frame <= kCacheFrames) {
+-            std::memcpy(data, it->data.data(), bytes);
+-            it->used = ++g_cache_clock;
+-            it->frame = frames_run();
+-            queue::post(queue::kDownloadAsync, qwords, 0, &key, sizeof key);
+-            return;
++            if (cache_check) {
++                checked = it->data;
++                checked_age = frames_run() - it->frame;
++                it->used = ++g_cache_clock;
++                it->frame = frames_run();
++            } else {
++                std::memcpy(data, it->data.data(), bytes);
++                it->used = ++g_cache_clock;
++                it->frame = frames_run();
++                queue::post(queue::kDownloadAsync, qwords, 0, &key, sizeof key);
++                return;
++            }
+         }
+     }
++    if (!checked.empty()) {
++        static std::uint64_t hits = 0, differ = 0, differ_bytes = 0;
++        const std::uint32_t seen_c = g_downloads.load();
++        const std::uintptr_t target_c = reinterpret_cast<std::uintptr_t>(data);
++        queue::post(queue::kDownload, qwords, 0, &target_c, sizeof target_c);
++        while (g_downloads.load() == seen_c) queue::wait(g_downloads, seen_c, queue::Wait::Download);
++        std::size_t nb = 0;
++        for (std::size_t i = 0; i < bytes; ++i) nb += checked[i] != data[i];
++        ++hits;
++        if (nb) {
++            ++differ;
++            differ_bytes += nb;
++            if (differ <= 40)
++                std::fprintf(stderr, "[cache-check] differ: frame %llu age %llu sbp %u bytes %zu of %zu\n",
++                             static_cast<unsigned long long>(frames_run()), static_cast<unsigned long long>(checked_age),
++                             static_cast<std::uint32_t>(key.buf & 0x3FFFu), nb, bytes);
++        }
++        if (hits % 500 == 0)
++            std::fprintf(stderr, "[cache-check] %llu hits compared, %llu differ (%llu bytes) (frame %llu)\n",
++                         static_cast<unsigned long long>(hits), static_cast<unsigned long long>(differ),
++                         static_cast<unsigned long long>(differ_bytes), static_cast<unsigned long long>(frames_run()));
++        remember(key, data, bytes);
++        std::memcpy(data, checked.data(), bytes);
++        return;
++    }
+     const std::uint32_t seen = g_downloads.load();
+     const std::uintptr_t target = reinterpret_cast<std::uintptr_t>(data);
+     queue::post(queue::kDownload, qwords, 0, &target, sizeof target);
+@@ -1565,9 +1607,9 @@ void note_transfer(std::uint32_t reg, std::uint64_t value) {
+         ShadowDownload &d = g_shadow_download;
+         if (static const bool trace = std::getenv("PS2_TRACE_DOWNLOADS") != nullptr; trace && d.active)
+             // One line per download, written when the next transfer starts: the rectangle and how much of it the game read
+-            std::fprintf(stderr, "[gs] download %ux%u psm %02X: %llu qwords, read %u in %u reads (frame %llu)\n", d.w, d.h, d.psm,
++            std::fprintf(stderr, "[gs] download %ux%u psm %02X: %llu qwords, read %u in %u reads (frame %llu) sbp %u sbw %u ssax %u ssay %u\n", d.w, d.h, d.psm,
+                          static_cast<unsigned long long>(d.qwords), g_shadow.offset / 16, d.reads,
+-                         static_cast<unsigned long long>(frames_run()));
++                         static_cast<unsigned long long>(frames_run()), d.sbp, d.sbw, d.ssax, d.ssay);
+         g_shadow.offset = 0;
+         d = ShadowDownload{};
+         if ((value & 3u) == 1u && g_shadow.reg) {
+@@ -1575,6 +1617,10 @@ void note_transfer(std::uint32_t reg, std::uint64_t value) {
+             d.w = g_shadow.reg & 0xFFFu;
+             d.h = (g_shadow.reg >> 32) & 0xFFFu;
+             d.psm = (g_shadow.buf >> 24) & 0x3Fu;
++            d.sbp = static_cast<std::uint32_t>(g_shadow.buf & 0x3FFFu);
++            d.sbw = static_cast<std::uint32_t>((g_shadow.buf >> 16) & 0x3Fu);
++            d.ssax = static_cast<std::uint32_t>(g_shadow.pos & 0x7FFu);
++            d.ssay = static_cast<std::uint32_t>((g_shadow.pos >> 16) & 0x7FFu);
+             d.qwords = (std::uint64_t{d.w} * d.h * bits_per_pixel(d.psm) + 127) / 128;
+         }
+         break;
+@@ -1894,13 +1940,21 @@ std::uint32_t g_present_frame = 0;
+ 
+ std::uint32_t present_frame() { return g_present_frame; }
+ 
++// PS2_PICTURES_AHEAD=<n> (experiment, 1..16, default 2): how many presents the emulation thread may have posted that the drawing side has
++// not finished before it waits
++const std::uint32_t kPicturesAhead = [] {
++    const char *e = std::getenv("PS2_PICTURES_AHEAD");
++    const long v = e && *e ? std::atol(e) : 2;
++    return static_cast<std::uint32_t>(v < 1 ? 1 : v > 16 ? 16 : v);
++}();
++
+ void post_present() {
+     const DisplayRegs regs = display_regs();
+     queue::post(queue::kPresent, static_cast<std::uint32_t>(frame_count()), 0, &regs, sizeof regs);
+     ++g_posted_presents;
+     queue::stats_vblank(static_cast<std::uint32_t>(frame_count()), g_posted_presents - g_presented.load(), kernel::pace_pictures(),
+                         kernel::pace_refreshes());   // PS2_WAIT_STATS only
+-    for (std::uint32_t done = g_presented.load(); g_posted_presents - done > 2; done = g_presented.load()) queue::wait(g_presented, done, queue::Wait::Present);
++    for (std::uint32_t done = g_presented.load(); g_posted_presents - done > kPicturesAhead; done = g_presented.load()) queue::wait(g_presented, done, queue::Wait::Present);
+ }
+ 
+ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_present, double budget_ms) {

@@ -1,0 +1,20 @@
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -1,4 +1,7 @@
+ #include "crash.hpp"
++#ifdef PS2_PGO_GEN
++extern "C" int __llvm_profile_write_file(void);  // PGO instrumented build only: the process ends with _Exit, which skips the profile runtime's atexit
++#endif
+ #include "ps2/crash.hpp"
+ #include "ps2/disc.hpp"
+ #include "ps2/disc_bundle.hpp"
+@@ -723,6 +726,9 @@
+     if (draw_profile) write_profile(draw_profile);
+ #endif
+     std::fflush(nullptr);
++#ifdef PS2_PGO_GEN
++    __llvm_profile_write_file();
++#endif
+     std::_Exit(result);
+ }
+ 

@@ -1,0 +1,73 @@
+--- a/runtime/src/gs/queue.hpp
++++ b/runtime/src/gs/queue.hpp
+@@ -25,7 +25,10 @@
+ public:
+     void start(std::size_t capacity);
+     bool active() const { return capacity_ != 0; }
+-    bool empty() const { return head_.load(std::memory_order_acquire) == tail_.load(std::memory_order_acquire); }  // everything published is done (a message is popped after its work)
++    bool empty() const { return head_.load(std::memory_order_acquire) == tail_.load(std::memory_order_acquire); }
++    // defer-depth (patch 20, a log): published but not yet consumed; and, read by the producer thread only, written but not yet published
++    std::uint64_t queued_bytes() const { return head_.load(std::memory_order_acquire) - tail_.load(std::memory_order_acquire); }
++    std::uint64_t unpublished_bytes() const { return write_ - head_.load(std::memory_order_relaxed); }  // everything published is done (a message is popped after its work)
+     void post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes);
+     // A batch on the producer side: posts after hold() are written at once but published together, at flush() (or when kBatchBytes
+     // have gathered, or before the producer waits for space). Only the producer calls these; a ring nobody holds publishes every post.
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -1781,8 +1781,36 @@
+                  static_cast<unsigned long long>(frames_run()));
+ }
+ 
++// defer-depth (patch 20): PS2_DEFER_DEPTH=1 records the rings' backlog each time finish() has to wait
++namespace depth {
++bool on() {
++    static const bool v = [] { const char *e = std::getenv("PS2_DEFER_DEPTH"); return e && e[0] == '1'; }();
++    return v;
++}
++struct Sum {
++    std::uint64_t n = 0, vu = 0, vu_unpub = 0, render = 0, vu_max = 0, render_max = 0, vu_zero = 0, render_zero = 0;
++    void add() {
++        const std::uint64_t v = queue::vu_active() ? queue::vu().queued_bytes() : 0;
++        const std::uint64_t u = queue::vu_active() ? queue::vu().unpublished_bytes() : 0;
++        const std::uint64_t r = queue::render().queued_bytes();
++        ++n, vu += v, vu_unpub += u, render += r;
++        vu_max = std::max(vu_max, v), render_max = std::max(render_max, r);
++        vu_zero += v == 0, render_zero += r == 0;
++    }
++    void print(const char *what) const {
++        if (!n) return;
++        std::fprintf(stderr, "[defer-depth] %s %llu: vu ring %.1f KiB mean (max %.1f, empty in %llu), emulation unpublished %.1f KiB mean, "
++                     "drawing ring %.1f KiB mean (max %.1f, empty in %llu)\n", what, static_cast<unsigned long long>(n), vu / 1024.0 / n,
++                     vu_max / 1024.0, static_cast<unsigned long long>(vu_zero), vu_unpub / 1024.0 / n, render / 1024.0 / n,
++                     render_max / 1024.0, static_cast<unsigned long long>(render_zero));
++    }
++};
++Sum g_served, g_asked;  // waiting for the kDownload to be served / for its bytes (nonblock), sampled when the wait starts
++}  // namespace depth
++
+ void finish(Pending &p) {
+     if (static_cast<std::int32_t>(g_downloads.load() - p.ticket) < 0) {
++        if (depth::on()) depth::g_served.add();
+         ++g_waited;
+         const auto start = std::chrono::steady_clock::now();
+         for (std::uint32_t v; static_cast<std::int32_t>((v = g_downloads.load()) - p.ticket) < 0;)
+@@ -1792,6 +1820,7 @@
+     // defer-nonblock: served is not yet landed; if its bytes are not there, ask the drawing thread for them (it may be idle) and wait
+     if (p.nonblock && static_cast<std::int32_t>(g_deferred_ready.load() - p.ticket) < 0) {
+         ++g_asked;
++        if (depth::on()) depth::g_asked.add();
+         const auto start = std::chrono::steady_clock::now();
+         queue::post(queue::kDownloadSettle, 0, 0, nullptr, 0);
+         for (std::uint32_t v; static_cast<std::int32_t>((v = g_deferred_ready.load()) - p.ticket) < 0;)
+@@ -1800,7 +1829,10 @@
+     }
+     if (!p.before.empty() && std::memcmp(p.before.data(), p.dst, p.bytes) != 0) ++g_written;
+     std::memcpy(p.dst, p.data.get(), p.bytes);
+-    if (++g_finished % 500 == 0) report();
++    if (++g_finished % 500 == 0) {
++        report();
++        if (depth::on()) depth::g_served.print("served-wait"), depth::g_asked.print("bytes-wait"), depth::g_served = {}, depth::g_asked = {};
++    }
+ }
+ 
+ // Finishes the pending downloads whose bytes overlap [dst, dst + bytes), oldest first

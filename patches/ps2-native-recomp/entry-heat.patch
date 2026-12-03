@@ -1,0 +1,79 @@
+--- a/runtime/src/dispatch.cpp
++++ b/runtime/src/dispatch.cpp
+@@ -142,6 +142,68 @@
+ };
+ EntryCount g_entry_count;
+ 
++// Diagnostic (Saint Seiya port, patch 22 entry-heat): with PS2_ENTRY_HEAT=<file> dispatch() reads the time counter at every entry and
++// charges the time since the previous entry to the previous entry's address (so an address owns what ran, and waited, until the next
++// indirect call or cross-unit jump). PS2_ENTRY_HEAT_FROM/TO bound the window in frames_run(). The file is written when the window closes
++// (the process may end without running static destructors, so a window left open writes nothing: PS2_ENTRY_HEAT_TO is required); the file gets the
++// top 60 addresses by time and by entries, with the share of the window's total, in hex, ready to give to DecompileFunctions.java.
++// Time is in rdtsc ticks (the share is what matters). Only the EE thread dispatches, so there is no lock. Off: one branch per dispatch.
++struct EntryHeat {
++    struct Slot {
++        std::uint64_t ticks = 0, n = 0;
++    };
++    const char *path = std::getenv("PS2_ENTRY_HEAT");
++    std::uint64_t from = 0, to = ~0ull, last_tsc = 0;
++    std::uint32_t last_pc = 0;
++    bool armed = false, dumped = false;
++    std::unordered_map<std::uint32_t, Slot> slots;
++    EntryHeat() {
++        if (!path || !*path) { path = nullptr; return; }
++        if (const char *s = std::getenv("PS2_ENTRY_HEAT_FROM")) from = std::strtoull(s, nullptr, 10);
++        if (const char *s = std::getenv("PS2_ENTRY_HEAT_TO")) to = std::strtoull(s, nullptr, 10);
++        else std::fprintf(stderr, "[entry-heat] PS2_ENTRY_HEAT_TO is not set: the window never closes and no file is written\n");
++    }
++    void hit(std::uint32_t pc) {
++        const std::uint64_t now = __builtin_ia32_rdtsc();
++        const std::uint64_t f = frames_run();
++        const bool in = f >= from && f < to;
++        if (armed) {
++            Slot &s = slots[last_pc];
++            s.ticks += now - last_tsc;
++            ++s.n;
++        }
++        if (!in && armed) dump();   // the process may end without running static destructors: write when the window closes
++        armed = in;
++        last_pc = pc;
++        last_tsc = now;
++    }
++    void dump() {
++        if (!path || dumped) return;
++        dumped = true;
++        std::vector<std::pair<std::uint32_t, Slot>> v(slots.begin(), slots.end());
++        std::uint64_t tt = 0, tn = 0;
++        for (const auto &e : v) { tt += e.second.ticks; tn += e.second.n; }
++        std::FILE *f = std::fopen(path, "w");
++        if (!f) return;
++        std::fprintf(f, "# entry-heat frames %llu..%llu, %zu addresses, %llu entries, %llu ticks\n", static_cast<unsigned long long>(from),
++                     static_cast<unsigned long long>(to), v.size(), static_cast<unsigned long long>(tn), static_cast<unsigned long long>(tt));
++        for (int pass = 0; pass < 2; ++pass) {
++            const std::size_t k = std::min<std::size_t>(60, v.size());
++            std::partial_sort(v.begin(), v.begin() + k, v.end(), [pass](const auto &a, const auto &b) {
++                return pass == 0 ? a.second.ticks > b.second.ticks : a.second.n > b.second.n;
++            });
++            std::fprintf(f, "# top %zu by %s: pc ticks%% entries ticks/entry\n", k, pass == 0 ? "time" : "entries");
++            for (std::size_t i = 0; i < k; ++i)
++                std::fprintf(f, "%08X %6.2f %llu %llu\n", v[i].first, tt ? 100.0 * static_cast<double>(v[i].second.ticks) / static_cast<double>(tt) : 0.0,
++                             static_cast<unsigned long long>(v[i].second.n),
++                             static_cast<unsigned long long>(v[i].second.n ? v[i].second.ticks / v[i].second.n : 0));
++        }
++        std::fclose(f);
++    }
++    ~EntryHeat() { dump(); }
++};
++EntryHeat g_entry_heat;
++
+ constexpr std::uint32_t kModuleMagic = 0x32524E53u;
+ // The "xff2" objects of Shadow of the Colossus: same search, the size sits at 0x14
+ constexpr std::uint32_t kXffMagic = 0x32666678u;
+@@ -484,6 +546,7 @@
+     if (pc == kHandlerReturn || pc == kIdle) return;
+     if (g_entry_trace.path) g_entry_trace.seen[(pc & 0x1FFFFFFu) >> 2] = 1;
+     if (g_entry_count.on) g_entry_count.hit(pc, c.r[31].w[0]);
++    if (g_entry_heat.path) g_entry_heat.hit(pc);
+     if (g_forced.on && interp_forced(pc)) [[clang::musttail]] return interpret(c, 0u, depth);
+     const UnitInfo *u = unit_for(pc);
+     const std::uint16_t id = u ? u->entries[(pc - u->base) >> 2] : 0;

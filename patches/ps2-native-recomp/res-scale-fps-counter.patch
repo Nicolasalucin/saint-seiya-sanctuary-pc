@@ -1,0 +1,139 @@
+diff --git a/host/main.cpp b/host/main.cpp
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -120,7 +120,7 @@
+                  "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
+                  "              [--save-state frame:file] [--load-state file|newest] [--quick-dir dir] [--widescreen] [--patches file]\n"
+                  "              [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n"
+-                 "              [--mode normal|fast] [--fps native|50|60|120|180|240|unlimited] [--help]\n");
++                 "              [--mode normal|fast] [--fps native|50|60|120|180|240|unlimited] [--res-scale 1|2|3|4] [--audio-hd] [--fps-counter] [--help]\n");
+     return 2;
+ }
+ 
+@@ -669,9 +669,16 @@
+ static bool apply_play_options(int argc, char **argv, bool from_disc) {
+     for (int i = from_disc ? 1 : 2; i < argc; ++i) {
+         const std::string a = argv[i];
+-        if ((a == "--mode" || a == "--fps") && i + 1 < argc) {
++        if (a == "--audio-hd") {
++            ps2::os::set_env("PS2_AUDIO_HD", "1");
++        } else if (a == "--fps-counter") {
++            ps2::os::set_env("PS2_FPS_COUNTER", "1");
++        } else if ((a == "--mode" || a == "--fps" || a == "--res-scale") && i + 1 < argc) {
+             const std::string v = argv[++i];
+-            if (a == "--mode") {
++            if (a == "--res-scale") {
++                if (v != "1" && v != "2" && v != "3" && v != "4") return false;
++                ps2::os::set_env("PS2_SCALE", v);
++            } else if (a == "--mode") {
+                 if (v != "normal" && v != "fast") return false;
+                 ps2::os::set_env("PS2_FAST_GFX", v == "fast" ? "1" : "0");
+             } else if (v == "native" || v == "50" || v == "60" || v == "120" || v == "180" || v == "240") {
+@@ -683,7 +690,7 @@
+             } else {
+                 return false;
+             }
+-        } else if (a == "--mode" || a == "--fps") {
++        } else if (a == "--mode" || a == "--fps" || a == "--res-scale") {
+             return false;
+         }
+     }
+@@ -966,7 +973,8 @@
+         else if (a == "--replay-continue") ps2::g_options.replay_continue = true;
+         else if (a == "--rtc" && i + 1 < argc) ps2::g_options.rtc_epoch = std::strtoull(argv[++i], nullptr, 10);
+         else if (a == "--quick-dir" && i + 1 < argc) ps2::g_options.quick_dir = argv[++i];
+-        else if ((a == "--mode" || a == "--fps") && i + 1 < argc) ++i;   // already applied by apply_play_options
++        else if ((a == "--mode" || a == "--fps" || a == "--res-scale") && i + 1 < argc) ++i;   // already applied by apply_play_options
++        else if (a == "--audio-hd" || a == "--fps-counter") {}   // already applied by apply_play_options
+         else return usage();
+     }
+ #ifdef PS2_WINDOW
+diff --git a/host/window.cpp b/host/window.cpp
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -162,7 +162,9 @@
+ bool g_note_wanted = false;  // a save or load was asked by the menu: the next message about it is shown over the picture
+ std::string g_note_text;  // not empty while the note is up
+ Uint32 g_note_until = 0;
+-bool g_overlay_on = false;  // g_menu_picture is laid over the game's picture (the menu, or the note)
++bool g_overlay_on = false;  // g_menu_picture is laid over the game's picture (the menu, the note, or the frame rate counter)
++bool g_fps_counter = false;  // PS2_FPS_COUNTER=1 (--fps-counter): the frame rate in the top left corner, updated once a second
++std::string g_fps_text;
+ std::uint64_t g_script_extra = 0;  // the pad script's clock goes on while the menu is open (the game's frames stand still)
+ 
+ void refresh_title() {
+@@ -889,7 +891,7 @@
+ // Makes the panel (the menu, or the note after it) for the window's size and hands it to the one who draws (or takes it away).
+ void menu_paint(bool show_again = true) {
+     if (show_again) g_menu_redraw = true;
+-    g_overlay_on = g_menu.is_open() || !g_note_text.empty();
++    g_overlay_on = g_menu.is_open() || !g_note_text.empty() || (g_fps_counter && !g_fps_text.empty());
+     if (!g_overlay_on) {
+ #ifdef PS2_GPU
+         if (g_gpu_present) ps2::gs::gpu::set_overlay(nullptr, 0, 0, 0, 0);
+@@ -914,8 +916,10 @@
+             v.key_note = g_key_note;
+         }
+         g_menu.draw(w, h, v, g_menu_picture);
+-    } else {
++    } else if (!g_note_text.empty()) {
+         quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture);
++    } else {
++        quickmenu::Menu::draw_corner(w, h, g_fps_text, g_menu_picture);
+     }
+     const quickmenu::Picture &p = g_menu_picture;
+ #ifdef PS2_GPU
+@@ -1579,6 +1583,12 @@
+                   (cpu - cpu_start) / seconds * 100.0, (gpu - gpu_start) / (seconds * 10.0), resident_mb(), queued, stretched);
+     g_speed_title = title;
+     refresh_title();
++    if (g_fps_counter) {
++        char fps[24];
++        std::snprintf(fps, sizeof fps, "%.1f FPS", static_cast<double>(frames) / seconds);
++        g_fps_text = fps;
++        if (!g_menu.is_open()) menu_paint(false);
++    }
+     start = now;
+     frames = 0;
+     cpu_start = cpu;
+@@ -1886,6 +1896,7 @@
+         if (!g_look_forced) std::fprintf(stderr, "[video] PS2_LOOK=%s is not crisp, crisp_edges, soft, soft_edges, sharp, sharp_edges or 0 to 5, ignored\n", word.c_str());
+     }
+     load_keys();
++    g_fps_counter = !ps2::os::env("PS2_FPS_COUNTER").empty() && ps2::os::env("PS2_FPS_COUNTER") != "0";
+     // The inner resolution: PS2_SCALE when it is set, else the 'scale' line of keys.ini (the quick menu writes it), else 1. It is read
+     // when the graphics start (run_window, after this), so setting it here is in time.
+     g_scale_locked = !ps2::os::env("PS2_SCALE").empty();
+diff --git a/host/quickmenu.hpp b/host/quickmenu.hpp
+--- a/host/quickmenu.hpp
++++ b/host/quickmenu.hpp
+@@ -62,6 +62,8 @@
+     void draw(int window_width, int window_height, const Values &values, Picture &out);
+     // A small panel with one line of text at the top of the window (for a few seconds after the menu is closed: "Saved", "Loaded")
+     static void draw_note(int window_width, int window_height, const std::string &text, Picture &out);
++    // A small panel in the top left corner of the window (the frame rate counter, --fps-counter).
++    static void draw_corner(int window_width, int window_height, const std::string &text, Picture &out);
+ 
+ private:
+     bool open_ = false;
+diff --git a/host/quickmenu.cpp b/host/quickmenu.cpp
+--- a/host/quickmenu.cpp
++++ b/host/quickmenu.cpp
+@@ -395,4 +395,17 @@
+     c.text(pad * s, pad * s, s, text, kTitle);
+ }
+ 
++void Menu::draw_corner(int window_width, int window_height, const std::string &text, Picture &out) {
++    const int pad = 3;
++    const int units_w = 2 * pad + static_cast<int>(text.size()) * 6, units_h = 2 * pad + 8;
++    const int s = std::clamp(std::min(window_height / 360, window_width / 4 / units_w), 1, 4);
++    out.width = units_w * s;
++    out.height = units_h * s;
++    out.x = std::max(0, window_height / 90);
++    out.y = std::max(0, window_height / 90);
++    out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, kPanel);
++    Canvas c{out};
++    c.text(pad * s, pad * s, s, text, kTitle);
++}
++
+ }  // namespace quickmenu
