@@ -82,5 +82,5 @@ Sin esta opción, `--fps 60` (o más) **acelera el juego**: cada cuadro emulado 
 - Con `--fps-counter`, el contador muestra las imágenes nuevas por segundo y, entre paréntesis, los fotogramas del juego. En partes de la pelea el juego cambia la imagen menos de 50 veces por segundo.
 - `PS2_SMOOTH_LOG=1` escribe una línea por segundo con esas dos cifras.
 - **QTE:** en el de resurrección de Atena (pelea Hyoga contra Hyoga), con entrada scriptada, el juego responde igual con y sin la opción (RAM idéntica). No mide la reacción de una persona. No se probaron otros QTE.
-- **Bajones que esta opción no arregla** (pasan igual en nativo en la PC de pruebas, GeForce 940MX; mejora pendiente para v1.1 o posterior): pilar destruido 27–35 f/s (con cuadros de hasta ~80–100 ms), menú principal 35–42, selección de personaje 40–42, título 36–38.
+- **Bajones que esta opción no arregla** (pasan igual en nativo en la PC de pruebas, GeForce 940MX; mejora pendiente, ver el roadmap del README): pilar destruido 27–35 f/s (con cuadros de hasta ~80–100 ms), menú principal 35–42, selección de personaje 40–42, título 36–38.
 - **No verificado:** topes de 120 Hz o más en pantalla (el monitor de pruebas es de 60 Hz) y la combinación con `--res-scale 2` o más.

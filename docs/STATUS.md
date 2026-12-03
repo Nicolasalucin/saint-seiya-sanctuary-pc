@@ -1,8 +1,14 @@
 # Estado del proyecto
 
+## F-0103 (2026-12-03): renombrada a v0.5.0 (preliminar) y roadmap
+- **Pedido del usuario:** la publicación pasa de `v1.0.0` a `v0.5.0` porque falta bastante; roadmap en el README.
+- **Comprobado:** la Release `v1.0.0` publicada tenía el .zip correcto (sha256 igual al local). **CI de GitHub: falla** en el paso «Compilar» (MSYS2 GCC; primera vez que corre); causa sin identificar: el log requiere sesión y reproducirlo con un GCC portátil fue bloqueado por el modo automático.
+- **Próximo paso:** el usuario pasa la Release al tag `v0.5.0` con el .zip nuevo; después borrar el tag `v1.0.0`. Arreglar el CI con el log.
+
 ## F-0102 (2026-12-03): publicación de la v1.0.0
 - **Decisión del usuario:** publicar en https://github.com/Nicolasalucin/saint-seiya-sanctuary-pc una copia de un solo commit (rama local `public`, autor con correo noreply), sin el historial; `config/functions.csv` incluido.
 - **Hecho:** URL y dos frases corregidas en `README.md`; paquete rearmado. El historial de `agents/runner` queda solo en esta PC. **Nunca** `git push --all` ni push de `agents/runner` o `main`.
+- **Push hecho y comprobado:** `origin/main` y el tag `v1.0.0` apuntan al commit único `42b6d1c`.
 - **Próximo paso:** el usuario adjunta el .zip en la Release `v1.0.0`.
 
 ## F-0101 (2026-12-03): v1.0.0 preparada, sin publicar

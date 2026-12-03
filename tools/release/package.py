@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Arma el paquete publico de Windows (carpeta + .zip) a partir de una lista cerrada de archivos, y verifica el .zip.
 
-Uso:  python tools/release/package.py --out D:/ss-release-v1.0.0 --zip D:/SaintSeiya-TheSanctuary-PC-v1.0.0-win64.zip
+Uso:  python tools/release/package.py --out D:/ss-release-v0.5.0 --zip D:/SaintSeiya-TheSanctuary-PC-v0.5.0-win64.zip
           --sdl2 <carpeta de SDL2> --llvm <carpeta de llvm-mingw> [--launcher build/launcher/ss-launcher.exe]
       python tools/release/package.py --check <paquete.zip>
 NO incluye ps2run: ese programa lleva el codigo del juego traducido y lo genera cada usuario desde su disco. Incluye el codigo fuente

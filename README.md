@@ -1,9 +1,11 @@
-# Saint Seiya: The Sanctuary — port nativo para PC (v1.0.0, Windows x64)
+# Saint Seiya: The Sanctuary — port nativo para PC (v0.5.0, versión preliminar, Windows x64)
 
 Recompilación estática de la versión europea (PAL) de *Saint Seiya: The Sanctuary* (PlayStation 2, `SLES-53201`) a un programa nativo
 de Windows, construida sobre [`ps2-native-recomp`](https://github.com/exoteric33/ps2-native-recomp).
 
 Código fuente y descargas: <https://github.com/Nicolasalucin/saint-seiya-sanctuary-pc>
+
+**Es una versión preliminar: falta bastante.** Ver el [roadmap](#roadmap).
 
 ## Aviso legal
 
@@ -80,7 +82,7 @@ ejemplo *Lossless Scaling*). Es software de terceros y **no lo probamos**.
 
 Guía completa: [`docs/OPCIONES-DE-JUEGO.md`](docs/OPCIONES-DE-JUEGO.md).
 
-## Alcance y limitaciones de la v1.0.0
+## Alcance y limitaciones de la v0.5.0
 
 - Solo **Windows x64**.
 - Probado casi siempre con entrada automática (guiones). Hay muy poco juego de una persona registrado (dos corridas, unos 15 minutos en total). No está probado el
@@ -95,8 +97,33 @@ Guía completa: [`docs/OPCIONES-DE-JUEGO.md`](docs/OPCIONES-DE-JUEGO.md).
   pilar el juego va a 50 fotogramas por segundo, aunque en pantalla cambia la imagen menos veces (unas 32 de media).
 - `--smooth-fps` en pantallas de más de 60 Hz no se pudo medir.
 - La comparación con PCSX2 es parcial.
-- Planificado para v1.1 o posterior: soporte de la versión NTSC a 60 Hz, música propia (`--custom-bgm`), mejorar esos bajones, Linux,
-  macOS, Android y juego en línea.
+- **Linux, macOS y Android: todavía no hay versión.** Hoy solo existe la de Windows x64.
+
+## Roadmap
+
+El orden puede cambiar y no hay fechas comprometidas.
+
+**Hecho (v0.5.0)**
+- [x] El juego corre en Windows x64 desde tu propia copia, con launcher y preparación desde la ISO.
+- [x] Modo `normal` comparado bit a bit contra la referencia del propio port, y modo `fast`.
+- [x] Audio HD, 16:9, remapeo de controles, volcado y carga de texturas, `--smooth-fps`.
+
+**Antes de una 1.0: estabilidad en Windows**
+- [ ] Probar el juego completo con personas, no solo con entrada automática.
+- [ ] Probar la preparación en una PC limpia y en otros equipos.
+- [ ] Mejorar los bajones al romperse un pilar, en menús 3D y en la selección de personaje.
+- [ ] Investigar la pérdida del dispositivo gráfico con resolución interna 2x y 3x.
+- [ ] Probar mandos físicos y el guardado de partidas.
+- [ ] Ampliar la comparación con PCSX2 (imagen, audio y voces) y revisar el aviso `Ssd-IOP: Function error -19`.
+- [ ] Hacer que la compilación automática de GitHub (CI) pase.
+
+**Después**
+- [ ] Soporte de la versión NTSC a 60 Hz.
+- [ ] Música propia (`--custom-bgm`).
+- [ ] Linux.
+- [ ] macOS.
+- [ ] Android.
+- [ ] Juego en línea (al final).
 
 ## Código fuente, compilar y probar (desarrollo)
 
@@ -128,5 +155,5 @@ Native Windows x64 port of the European (PAL) release of *Saint Seiya: The Sanct
 it contains translated game code: the launcher builds it on your own machine from your own disc image (PCSX2 CRC `BE2213F9`). Features: a
 graphical launcher (setup from ISO, keyboard and gamepad remapping), a `normal` mode that is bit-exact against this port's own reference captures (comparison with PCSX2 is only partial) and a non-exact `fast` mode, HD audio,
 16:9, texture dump/replacement, and `--smooth-fps`, which keeps gameplay and audio at original speed with frame caps of 60 or higher
-(it does not add displayed frames). v1.0.0 is Windows only and lightly tested; known slowdowns on low-end GPUs. Licensed under GPL-3.0.
+(it does not add displayed frames). v0.5.0 is a preliminary release: Windows only (no Linux, macOS or Android builds yet) and lightly tested; known slowdowns on low-end GPUs. See the roadmap above. Licensed under GPL-3.0.
 The documentation is written in Spanish.
