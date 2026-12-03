@@ -35,7 +35,7 @@ FILES = [
 # codigo fuente del launcher que va en el paquete (GPL-3.0 seccion 6: el binario viaja con su fuente)
 SOURCE = [
     "launcher/CMakeLists.txt", "launcher/src/controls.cpp", "launcher/src/controls.h", "launcher/src/core.cpp", "launcher/src/core.h",
-    "launcher/src/main.cpp", "launcher/src/process.cpp", "launcher/src/process.h", "launcher/tests/core_test.cpp",
+    "launcher/src/main.cpp", "launcher/src/process.cpp", "launcher/src/child_process.h", "launcher/tests/core_test.cpp",
     "launcher/tests/process_test.cpp", "launcher/tests/sdl_mapping_test.cpp", "scripts/build-windows.ps1", "tools/launcher/fetch_imgui.py",
 ]
 MAX_PROGRAM = 8 * 1024 * 1024  # ningun programa del paquete llega; ps2run ronda los 50 MB
@@ -58,7 +58,10 @@ def expected_names(root: Path) -> set[str]:
 
 
 def git_email(root: Path) -> str:
-    r = subprocess.run(["git", "config", "user.email"], cwd=root, capture_output=True, text=True)
+    try:
+        r = subprocess.run(["git", "config", "user.email"], cwd=root, capture_output=True, text=True)
+    except OSError:  # sin git en el PATH (p. ej. la consola MSYS2 del CI): no hay correo que buscar
+        return ""
     return r.stdout.strip()
 
 

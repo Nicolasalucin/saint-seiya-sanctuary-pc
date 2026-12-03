@@ -5,7 +5,7 @@
 #include <thread>
 #include <vector>
 
-#include "../src/process.h"
+#include "../src/child_process.h"
 
 using namespace launcher;
 

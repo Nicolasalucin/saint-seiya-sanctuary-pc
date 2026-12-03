@@ -19,7 +19,7 @@ def run(text: str | None):
         p = Path(d) / "prof.txt"
         if text is not None:
             p.write_text(text, encoding="utf-8")
-        return subprocess.run([sys.executable, "-I", str(TOOL), str(p)], capture_output=True, text=True)
+        return subprocess.run([sys.executable, "-I", "-X", "utf8", str(TOOL), str(p)], capture_output=True, text=True, encoding="utf-8")
 
 
 class GpuProfileSum(unittest.TestCase):

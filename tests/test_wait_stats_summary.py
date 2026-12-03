@@ -49,7 +49,7 @@ def run(text, *extra):
     with tempfile.TemporaryDirectory() as d:
         p = Path(d) / "run.log"
         p.write_text(text, encoding="utf-8")
-        return subprocess.run([sys.executable, "-I", str(TOOL), str(p), *extra], capture_output=True, text=True)
+        return subprocess.run([sys.executable, "-I", "-X", "utf8", str(TOOL), str(p), *extra], capture_output=True, text=True, encoding="utf-8")
 
 
 class Units(unittest.TestCase):
@@ -151,7 +151,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(run(LOG, "--from-frame", "999").returncode, 1)
 
     def test_no_existe_falla(self):
-        r = subprocess.run([sys.executable, "-I", str(TOOL), "no_existe.log"], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, "-I", "-X", "utf8", str(TOOL), "no_existe.log"], capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(r.returncode, 1)
 
 

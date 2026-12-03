@@ -1,5 +1,10 @@
 # Estado del proyecto
 
+## F-0104 (2026-12-03): Release v0.5.0 preliminar y CI en verde
+- **Hecho con GitHub CLI (sesión del usuario):** Release pasada al tag `v0.5.0`, marcada preliminar, .zip cambiado y comprobado (sha256 igual al local); tag `v1.0.0` borrado. CI corregido (ver FINDINGS F-0104).
+- **Verificado:** CI verde en la rama de prueba `ci-fix`; local `ctest` 3/3, Python 163.
+- **Próximo paso:** roadmap del README, estabilidad en Windows.
+
 ## F-0103 (2026-12-03): renombrada a v0.5.0 (preliminar) y roadmap
 - **Pedido del usuario:** la publicación pasa de `v1.0.0` a `v0.5.0` porque falta bastante; roadmap en el README.
 - **Comprobado:** la Release `v1.0.0` publicada tenía el .zip correcto (sha256 igual al local). **CI de GitHub: falla** en el paso «Compilar» (MSYS2 GCC; primera vez que corre); causa sin identificar: el log requiere sesión y reproducirlo con un GCC portátil fue bloqueado por el modo automático.

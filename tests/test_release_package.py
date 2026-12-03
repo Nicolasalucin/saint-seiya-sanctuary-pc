@@ -6,6 +6,7 @@ import unittest
 import warnings
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools" / "release"))
@@ -103,6 +104,10 @@ class Check(unittest.TestCase):
             header.write_text("int x;\n", encoding="utf-8")
             with self.assertRaises(ValueError):
                 pk.sdl2_license(Path(d))
+
+    def test_without_git_there_is_no_email(self):
+        with mock.patch.object(pk.subprocess, "run", side_effect=FileNotFoundError("git")):
+            self.assertEqual(pk.git_email(ROOT), "")
 
     def test_check_of_a_zip(self):
         with tempfile.TemporaryDirectory() as d:

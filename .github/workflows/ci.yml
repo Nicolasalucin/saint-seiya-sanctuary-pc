@@ -7,11 +7,14 @@ on:
 jobs:
   windows:
     runs-on: windows-latest
+    env:
+      # Las herramientas escriben en espanol: sin esto, Python anterior a 3.15 usa la pagina de codigos de Windows
+      PYTHONUTF8: "1"
     defaults:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64

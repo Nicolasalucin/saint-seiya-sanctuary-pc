@@ -115,7 +115,7 @@ El orden puede cambiar y no hay fechas comprometidas.
 - [ ] Investigar la pérdida del dispositivo gráfico con resolución interna 2x y 3x.
 - [ ] Probar mandos físicos y el guardado de partidas.
 - [ ] Ampliar la comparación con PCSX2 (imagen, audio y voces) y revisar el aviso `Ssd-IOP: Function error -19`.
-- [ ] Hacer que la compilación automática de GitHub (CI) pase.
+- [x] La compilación automática de GitHub (CI: launcher y pruebas, sin datos del juego) pasa.
 
 **Después**
 - [ ] Soporte de la versión NTSC a 60 Hz.

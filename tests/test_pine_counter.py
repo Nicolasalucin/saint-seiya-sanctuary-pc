@@ -73,8 +73,8 @@ class FakePine:
 
 
 def run_tool(port, *extra):
-    return subprocess.run([sys.executable, "-I", str(TOOL), "--port", str(port), "--seconds", "0.4", "--interval", "0.1", *extra],
-                          capture_output=True, text=True, timeout=30)
+    return subprocess.run([sys.executable, "-I", "-X", "utf8", str(TOOL), "--port", str(port), "--seconds", "0.4", "--interval", "0.1", *extra],
+                          capture_output=True, text=True, encoding="utf-8", timeout=30)
 
 
 class Units(unittest.TestCase):
@@ -149,7 +149,7 @@ class AgainstFake(unittest.TestCase):
         self.assertNotIn("Traceback", r.stderr)
 
     def test_argumentos_invalidos(self):
-        r = subprocess.run([sys.executable, "-I", str(TOOL), "--seconds", "0"], capture_output=True, text=True, timeout=30)
+        r = subprocess.run([sys.executable, "-I", "-X", "utf8", str(TOOL), "--seconds", "0"], capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(r.returncode, 1)
 
 

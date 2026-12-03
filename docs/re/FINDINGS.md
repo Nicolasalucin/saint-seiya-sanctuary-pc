@@ -138,6 +138,13 @@ Formato y reglas: skill `re-findings`. Numeración correlativa F-0001, F-0002…
 - Pendiente: medir PCSX2 en la misma escena; explorar más modos (Historia, Zodiac Holiday, otros personajes y escenarios) y compilar sus microprogramas; automatizar "explorar y compilar" como paso del flujo.
 - Relacionado: F-0018, F-0022, F-0023
 
+### F-0104 · — · primer CI en GitHub: tres causas de fallo, corregidas (2026-12-03) (confianza: alta; medido en las ejecuciones de GitHub Actions)
+- **Compilación (MSYS2 GCC 16.2):** `launcher/src/process.h` tapaba al `<process.h>` de Windows que incluye `pthread.h` (`-I launcher/src`); renombrado a `child_process.h`, con prueba `tests/test_launcher_headers.py` (lista fija de nombres). Run 47140532027.
+- **Enlace:** `SDL2::SDL2main` iba después de `SDL2::SDL2`; el enlazador de GNU no resolvía. Run 47142576812.
+- **Pruebas de Python (3.14):** las herramientas escriben en español; sin modo UTF-8 la lectura fallaba, y `-I` ignora `PYTHONUTF8` (ahora `-X utf8` en esas llamadas). Además no hay `git` en esa consola y `package.git_email` no lo toleraba. Runs 47143051518 y 47143582318.
+- **Resultado:** run 47144291142 verde (compilar, `ctest`, pruebas de Python). Local con llvm-mingw: `ctest` 3/3, Python 163.
+- **No cambia** el .zip publicado como `v0.5.0`: su `launcher.exe` y su fuente (con `process.h`) son los del tag y compilan con llvm-mingw.
+
 ### F-0101 · — · preparación de la v1.0.0: paquete público, auditoría y primera partida de una persona (2026-12-03) (confianza: alta en lo medido)
 - **`ps2run.exe` NO es redistribuible (confianza: alta):** el build enlaza los 221 archivos `.cpp` de `generated/saintseiya` (el ejecutable del juego traducido; `build.ninja`, objetivo `ps2game`) y programas de VU compilados. El paquete público no lo incluye; cada usuario lo genera desde su disco.
 - **Paquete:** `tools/release/package.py` arma el .zip desde una lista cerrada y lo verifica (extensiones, nombres, carpetas, sha256 de `config/manifest.sha256`, programas fuera de la lista, ruta de usuario). 77 archivos; incluye el código fuente del launcher (el del .zip compila: `D:/ss-pkgtest/src_build.log`) y las licencias de terceros (ps2-native-recomp MIT, Dear ImGui, SDL2, LLVM, MinGW-w64). La prueba de preparación se hizo con la versión anterior de 63 archivos; desde entonces cambiaron `README.md`, documentos, los mensajes y comentarios de `prepare-game.sh`, y se agregaron fuentes y licencias.
